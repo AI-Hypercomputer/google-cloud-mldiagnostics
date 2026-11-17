@@ -23,6 +23,7 @@ from typing import Any
 import uuid
 
 from google_cloud_mldiagnostics.core import create_mlrun
+from google_cloud_mldiagnostics.core import global_manager
 from google_cloud_mldiagnostics.custom_types import exceptions
 from google_cloud_mldiagnostics.custom_types import mlrun_types
 import requests
@@ -141,6 +142,9 @@ def machinelearning_run(
         mlrun_types.RlOrchestrator.NONE
     ),
     workload_details: Mapping[str, Any] | None = None,
+    auto_capture_settings: (
+        mlrun_types.AutoCaptureSettings | Mapping[str, Any] | None
+    ) = None,
 ) -> mlrun_types.MLRun:
   """Create a new machine learning run.
 
@@ -187,6 +191,8 @@ def machinelearning_run(
         'parent_workload', 'creation-timestamp', 'labels'. Bare cluster names
         are supported in-cluster only; otherwise provide the full cluster
         resource path.
+      auto_capture_settings: Optional configuration for automatic profile
+        capture (AutoCaptureSettings or dict).
 
   Returns:
       MLRun: A new ML run instance
@@ -252,6 +258,19 @@ def machinelearning_run(
     raise exceptions.MLRunConfigurationError(
         f"Invalid rl_orchestrator: {rl_orchestrator!r}. Expected"
         " mlrun_types.RlOrchestrator or str."
+    )
+
+  auto_capture_settings = mlrun_types.validate_auto_capture_settings(
+      auto_capture_settings
+  )
+  if (
+      metric_only_run
+      and auto_capture_settings is not None
+      and auto_capture_settings.enabled
+  ):
+    raise exceptions.MLRunConfigurationError(
+        "auto_capture_settings cannot be enabled when metric_only_run=True."
+        " Automatic profile capture requires the XProf profiling tool."
     )
 
   base_url = base_url or os.environ.get("DIAGON_BASE_URL")
@@ -337,6 +356,7 @@ def machinelearning_run(
       accelerator_orchestrator=accelerator_orchestrator,
       application_framework=application_framework,
       rl_orchestrator=rl_orchestrator,
+      auto_capture_settings=auto_capture_settings,
       base_url=base_url,
       cluster_id=cluster_id,
       ml_run_id=ml_run_id,
@@ -345,3 +365,31 @@ def machinelearning_run(
       workload_details=workload_details,
       **extra_kwargs,
   )
+
+
+def update_auto_capture_settings(
+    auto_capture_settings: (
+        mlrun_types.AutoCaptureSettings | Mapping[str, Any] | None
+    ),
+) -> dict[str, Any] | None:
+  """Update automatic profile capture settings for the active ML run.
+
+  Args:
+      auto_capture_settings: The AutoCaptureSettings instance or dictionary of
+        settings to apply to the active ML run, or None to clear settings.
+
+  Returns:
+      The updated MLRun dictionary returned by the control plane, or None if
+      skipped on a non-master host/process or when using a self-hosted control
+      plane client.
+
+  Raises:
+      exceptions.MLRunConfigurationError: If auto_capture_settings is invalid
+        or enabled when metric_only_run is True.
+      exceptions.NoActiveRunError: If no active ML run is initialized.
+      exceptions.ControlPlaneClientNotInitializedError: If the control plane
+        client is not initialized on the master host.
+      requests.exceptions.RequestException: If the control plane HTTP request
+        fails.
+  """
+  return global_manager.update_auto_capture_settings(auto_capture_settings)

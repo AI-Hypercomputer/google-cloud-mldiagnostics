@@ -19,3 +19,4 @@ from . import mlrun
 
 
 machinelearning_run = mlrun.machinelearning_run
+update_auto_capture_settings = mlrun.update_auto_capture_settings

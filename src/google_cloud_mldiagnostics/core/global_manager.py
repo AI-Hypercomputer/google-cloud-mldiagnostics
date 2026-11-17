@@ -15,6 +15,7 @@
 """Module for managing global state."""
 
 from collections.abc import Mapping
+import dataclasses
 import logging
 import threading
 import time
@@ -24,6 +25,7 @@ from google_cloud_mldiagnostics import _version
 from google_cloud_mldiagnostics.clients import control_plane_client
 from google_cloud_mldiagnostics.clients import logging_client
 from google_cloud_mldiagnostics.clients import self_hosted_diagon_service_client
+from google_cloud_mldiagnostics.custom_types import exceptions
 from google_cloud_mldiagnostics.custom_types import metric_types
 from google_cloud_mldiagnostics.custom_types import mlrun_types
 from google_cloud_mldiagnostics.exporters import base_exporter
@@ -41,6 +43,22 @@ _GKE_RESPONSE_FIELD_MAP = (
     ("namespace", "namespace"),
     ("createTime", "creation-timestamp"),
 )
+
+
+def _should_write_to_control_plane(
+    mlrun: mlrun_types.MLRun,
+    *,
+    is_local_master: bool | None = None,
+) -> bool:
+  """Returns True if the current host/process should write to control plane."""
+  self_contained = bool(mlrun.control_plane_url)
+  if (
+      mlrun.orchestrator == mlrun_types.Orchestrator.GKE or self_contained
+  ) and not host_utils.is_master_host(mlrun.framework, mlrun.serving_engine):
+    return False
+  if is_local_master is not None:
+    return is_local_master
+  return host_utils.is_local_master_process(mlrun.framework)
 
 
 def _merge_workload_details_from_response(
@@ -189,22 +207,17 @@ class GlobalRunManager:
             environment=mlrun.environment,
         )
 
-      is_master = True
       is_local_master = host_utils.is_local_master_process(mlrun.framework)
-      if (
-          (mlrun.orchestrator == mlrun_types.Orchestrator.GKE or self_contained)
-          and not host_utils.is_master_host(
-              mlrun.framework, mlrun.serving_engine
-          )
-          or not is_local_master
-      ):
+      is_master = _should_write_to_control_plane(
+          mlrun, is_local_master=is_local_master
+      )
+      if not is_master:
         logger.info(
             "Skipping ML run initialization on control plane (run_group=%s,"
             " name=%s): Current host is not the master host.",
             mlrun.run_group,
             mlrun.name,
         )
-        is_master = False
         if not self._is_run_sync_needed(mlrun):
           self._run_synced = True
         elif is_local_master:
@@ -428,6 +441,41 @@ class GlobalRunManager:
           self._ml_run.workload_details, resp_workload_details
       )
 
+    if "autoCaptureSettings" in response:
+      resp_auto_capture = response.get("autoCaptureSettings")
+      if isinstance(resp_auto_capture, Mapping):
+        # pylint: disable=protected-access
+        known_settings = {
+            k: v
+            for k, v in resp_auto_capture.items()
+            if k in mlrun_types._AUTO_CAPTURE_KEY_MAP
+        }
+        # pylint: enable=protected-access
+        if known_settings:
+          known_settings.setdefault("enabled", False)
+        elif (
+            not resp_auto_capture
+            and self._ml_run.auto_capture_settings is not None
+            and self._ml_run.auto_capture_settings.enabled is not None
+            and not self._ml_run.auto_capture_settings.enabled
+        ):
+          known_settings["enabled"] = False
+        if known_settings:
+          try:
+            self._ml_run.auto_capture_settings = (
+                mlrun_types.AutoCaptureSettings.from_dict(known_settings)
+            )
+          except exceptions.MLRunConfigurationError:
+            logger.warning(
+                "Ignoring invalid autoCaptureSettings in control plane"
+                " response: %s",
+                resp_auto_capture,
+            )
+        else:
+          self._ml_run.auto_capture_settings = None
+      else:
+        self._ml_run.auto_capture_settings = None
+
   def _is_run_sync_needed(self, mlrun: mlrun_types.MLRun) -> bool:
     """Returns True if the ML run requires resolution from the control plane."""
     if self._control_plane_client is None:
@@ -525,6 +573,11 @@ class GlobalRunManager:
 
     if mlrun.rl_orchestrator != mlrun_types.RlOrchestrator.NONE:
       labels["rl_orchestrator"] = mlrun.rl_orchestrator.value.lower()
+    auto_capture_settings = None
+    if isinstance(
+        mlrun.auto_capture_settings, mlrun_types.AutoCaptureSettings
+    ):
+      auto_capture_settings = mlrun.auto_capture_settings.to_dict()
     try:
       response = self._control_plane_client.create_ml_run(  # pyrefly: ignore[missing-attribute]
           name=mlrun.name,
@@ -538,6 +591,7 @@ class GlobalRunManager:
           orchestrator=mlrun.orchestrator,
           workload_details=mlrun.workload_details,
           workload_targets=mlrun.workload_targets,
+          auto_capture_settings=auto_capture_settings,
       )
       logger.info(
           "Successfully created ML run: %s",
@@ -561,6 +615,7 @@ class GlobalRunManager:
             labels=labels,
             configs=mlrun.configs,
             workload_targets=mlrun.workload_targets,
+            auto_capture_settings=auto_capture_settings,
         )
         self._update_ml_run_from_response(response)
       else:
@@ -893,6 +948,97 @@ class GlobalRunManager:
         return getattr(self._control_plane_client, "last_updated_run", None)
       return None
 
+  def update_auto_capture_settings(
+      self,
+      auto_capture_settings: (
+          mlrun_types.AutoCaptureSettings | Mapping[str, Any] | None
+      ),
+  ) -> dict[str, Any] | None:
+    """Updates auto_capture_settings for the currently active ML run.
+
+    Args:
+        auto_capture_settings: The new AutoCaptureSettings (or dict) to apply,
+          or None to clear auto_capture_settings on the control plane.
+
+    Returns:
+        The updated MLRun dictionary from the control plane, or None if
+        skipped on a non-master host/process or when using a self-hosted
+        control plane client.
+
+    Raises:
+        exceptions.NoActiveRunError: If no active ML run is initialized.
+        exceptions.ControlPlaneClientNotInitializedError: If the control plane
+          client is not initialized on the master host.
+        exceptions.MLRunConfigurationError: If auto_capture_settings is invalid
+          or enabled when metric_only_run is True.
+    """
+    validated_settings = mlrun_types.validate_auto_capture_settings(
+        auto_capture_settings
+    )
+    with self._lock:
+      if not self._initialized or self._ml_run is None:
+        raise exceptions.NoActiveRunError(
+            "No active ML run found. Please initialize an ML run before"
+            " updating auto_capture_settings."
+        )
+      if (
+          self._ml_run.metric_only_run
+          and validated_settings is not None
+          and validated_settings.enabled
+      ):
+        raise exceptions.MLRunConfigurationError(
+            "auto_capture_settings cannot be enabled when"
+            " metric_only_run=True. Automatic profile capture requires the"
+            " XProf profiling tool."
+        )
+      if not _should_write_to_control_plane(self._ml_run):
+        logger.info(
+            "Skipping auto_capture_settings update on control plane"
+            " (name=%s): Current host is not the master host.",
+            self._ml_run.name,
+        )
+        self._ml_run.auto_capture_settings = validated_settings
+        return None
+      if self._control_plane_client is None:
+        raise exceptions.ControlPlaneClientNotInitializedError(
+            "Control plane client is not initialized on the master host."
+        )
+      serialized_settings = (
+          validated_settings.to_dict()
+          if validated_settings is not None
+          else None
+      )
+      if serialized_settings is not None and isinstance(
+          auto_capture_settings, Mapping
+      ):
+        for raw_key, raw_val in auto_capture_settings.items():
+          if raw_val is None:
+            # pylint: disable=protected-access
+            camel_key = mlrun_types._AUTO_CAPTURE_CAMEL_CASE_MAP.get(
+                raw_key, raw_key
+            )
+            # pylint: enable=protected-access
+            serialized_settings[camel_key] = None
+      response = self._control_plane_client.update_ml_run(
+          name=self._ml_run.name,
+          auto_capture_settings=serialized_settings,
+          update_mask="auto_capture_settings",
+      )
+      if (
+          validated_settings is not None
+          and serialized_settings
+          and validated_settings.enabled is None
+          and self._ml_run.auto_capture_settings is not None
+          and self._ml_run.auto_capture_settings.enabled is not None
+          and not self._ml_run.auto_capture_settings.enabled
+      ):
+        validated_settings = dataclasses.replace(
+            validated_settings, enabled=False
+        )
+      self._ml_run.auto_capture_settings = validated_settings
+      self._update_ml_run_from_response(response)
+      return response
+
   def clear(self) -> None:
     """Clear the current run state."""
     with self._lock:
@@ -1008,3 +1154,13 @@ def ensure_run_synced(
   get_global_run_manager().ensure_run_synced(
       max_attempts=max_attempts, initial_delay_sec=initial_delay_sec
   )
+
+
+def update_auto_capture_settings(
+    auto_capture_settings: (
+        mlrun_types.AutoCaptureSettings | Mapping[str, Any] | None
+    ),
+) -> dict[str, Any] | None:
+  """Update auto_capture_settings on the active MLRun via the global manager."""
+  manager = get_global_run_manager()
+  return manager.update_auto_capture_settings(auto_capture_settings)

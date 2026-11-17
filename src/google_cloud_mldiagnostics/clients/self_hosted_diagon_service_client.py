@@ -14,6 +14,7 @@
 
 """HTTP client for the Self-Hosted Diagon Control Plane."""
 
+from collections.abc import Mapping
 import datetime
 import hashlib
 import logging
@@ -264,6 +265,7 @@ class SelfHostedDiagonServiceClient:
       orchestrator: str | None = None,
       workload_details: dict[str, Any] | None = None,
       workload_targets: list[dict[str, Any]] | None = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
   ) -> dict[str, Any] | None:
     _ = (
         tools,
@@ -271,6 +273,11 @@ class SelfHostedDiagonServiceClient:
         orchestrator,
         workload_targets,
     )
+    if auto_capture_settings is not None:
+      logger.warning(
+          "auto_capture_settings is not supported by"
+          " SelfHostedDiagonServiceClient and will be ignored."
+      )
     workload_details = workload_details or {}
     workload_id = workload_details.get("id", "")
     if not workload_id:
@@ -460,6 +467,7 @@ class SelfHostedDiagonServiceClient:
       labels: dict[str, str] | None = None,
       configs: dict[str, Any] | None = None,
       workload_targets: list[dict[str, Any]] | None = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
       update_mask: str = "*",
   ) -> dict[str, Any] | None:
     _ = (
@@ -468,8 +476,14 @@ class SelfHostedDiagonServiceClient:
         tools,
         artifacts,
         workload_targets,
-        update_mask,
     )
+    if auto_capture_settings is not None or "auto_capture_settings" in (
+        m.strip() for m in update_mask.split(",")
+    ):
+      logger.warning(
+          "auto_capture_settings is not supported by"
+          " SelfHostedDiagonServiceClient and will be ignored."
+      )
     if not run_phase:
       return None
 

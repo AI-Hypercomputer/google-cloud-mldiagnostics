@@ -81,6 +81,7 @@ def initialize_mlrun(
     rl_orchestrator: mlrun_types.RlOrchestrator = (
         mlrun_types.RlOrchestrator.NONE
     ),
+    auto_capture_settings: mlrun_types.AutoCaptureSettings | None = None,
     base_url: str | None = None,
     cluster_id: str | None = None,
     ml_run_id: str | None = None,
@@ -116,6 +117,7 @@ def initialize_mlrun(
       application_framework: The application framework used for the ML run.
         Default is NONE.
       rl_orchestrator: The RL orchestrator used for the ML run. Default is NONE.
+      auto_capture_settings: Optional settings for automatic profile capture.
       base_url: Optional URL for the self-hosted Diagon Control Plane.
       cluster_id: Optional cluster identifier for self-hosted runs.
       ml_run_id: Optional deterministic ML run ID for self-hosted runs.
@@ -271,6 +273,7 @@ def initialize_mlrun(
       accelerator_orchestrator=accelerator_orchestrator,
       application_framework=application_framework,
       rl_orchestrator=rl_orchestrator,
+      auto_capture_settings=auto_capture_settings,
       control_plane_url=base_url,
       cluster_id=cluster_id,
       ml_run_id=ml_run_id,

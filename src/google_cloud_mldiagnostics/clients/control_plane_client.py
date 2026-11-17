@@ -41,6 +41,14 @@ _GKE_RESOLVE_MAX_ATTEMPTS = 8
 _GKE_RESOLVE_INITIAL_DELAY_SEC = 1.0
 _GKE_RESOLVE_BASE_DELAY_SEC = 1.0
 _GKE_RESOLVE_MAX_DELAY_SEC = 16.0
+_PROTO3_AUTO_CAPTURE_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "captureType": "CAPTURE_TYPE_UNSPECIFIED",
+    "defaultProfilerTargets": [],
+    "hostTracerLevel": "HOST_TRACER_LEVEL_UNSPECIFIED",
+    "deviceTracerLevel": "DEVICE_TRACER_LEVEL_UNSPECIFIED",
+    "pythonTracerLevel": "PYTHON_TRACER_LEVEL_UNSPECIFIED",
+}
 
 
 def _jittered_delay(delay: float) -> float:
@@ -374,6 +382,7 @@ class ControlPlaneClient:
       orchestrator: Optional[str] = None,
       workload_details: Optional[Dict[str, Any]] = None,
       workload_targets: Optional[List[Dict[str, Any]]] = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
   ) -> Dict[str, Any]:
     """Create a new ML run using the Google Cloud API.
 
@@ -390,6 +399,7 @@ class ControlPlaneClient:
           GKE)
         workload_details: Details about the workload
         workload_targets: Targets for the workload
+        auto_capture_settings: Automatic profile capture settings
 
     Returns:
         Response from the API as a dictionary
@@ -397,25 +407,28 @@ class ControlPlaneClient:
     Raises:
         requests.exceptions.RequestException: If the HTTP request fails
     """
-    payload = {"displayName": display_name, "name": name}
+    payload: dict[str, Any] = {"displayName": display_name, "name": name}
 
     if configs:
-      payload["configs"] = configs  # pyrefly: ignore[bad-assignment]
+      payload["configs"] = configs
 
     if artifacts:
-      payload["artifacts"] = artifacts  # pyrefly: ignore[bad-assignment]
+      payload["artifacts"] = artifacts
 
     if run_group:
       payload["runSet"] = run_group
 
     if labels:
-      payload["labels"] = labels  # pyrefly: ignore[bad-assignment]
+      payload["labels"] = labels
 
     if run_phase:
       payload["runPhase"] = run_phase
 
     if tools:
-      payload["tools"] = tools  # pyrefly: ignore[bad-assignment]
+      payload["tools"] = tools
+
+    if auto_capture_settings:
+      payload["autoCaptureSettings"] = dict(auto_capture_settings)
 
     if orchestrator:
       payload["orchestrator"] = orchestrator
@@ -514,6 +527,7 @@ class ControlPlaneClient:
             configs=configs,
             orchestrator=orchestrator,
             workload_targets=workload_targets,
+            auto_capture_settings=auto_capture_settings,
         )
       if post_failed:
         logger.error(
@@ -1039,6 +1053,7 @@ class ControlPlaneClient:
       configs: dict[str, Any] | None = None,
       orchestrator: str | None = None,
       workload_targets: list[dict[str, Any]] | None = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
   ) -> dict[str, Any]:
     """Recovers an existing ML run on ALREADY_EXISTS conflict."""
     logger.info("ML run already exists. Recovering run ID %r.", existing_run_id)
@@ -1058,6 +1073,7 @@ class ControlPlaneClient:
           labels=labels,
           configs=configs,
           workload_targets=workload_targets,
+          auto_capture_settings=auto_capture_settings,
           update_mask=update_mask,
       )
     except requests.exceptions.RequestException as e:
@@ -1084,6 +1100,7 @@ class ControlPlaneClient:
       labels: Optional[Dict[str, str]] = None,
       configs: Optional[Dict[str, Any]] = None,
       workload_targets: Optional[List[Dict[str, Any]]] = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
       update_mask: str = "*",
   ) -> Dict[str, Any]:
     """Update an existing ML run.
@@ -1102,6 +1119,7 @@ class ControlPlaneClient:
         labels: Optional new dictionary of labels to merge
         configs: Optional new dictionary of configs to merge
         workload_targets: Optional new list of workload targets
+        auto_capture_settings: Optional new dictionary of auto capture settings
         update_mask: Update mask for the ML run
 
     Returns:
@@ -1127,6 +1145,7 @@ class ControlPlaneClient:
             labels=labels,
             configs=configs,
             workload_targets=workload_targets,
+            auto_capture_settings=auto_capture_settings,
             update_mask=update_mask,
         )
         sanitized_result = self._sanitize_ml_run_dict(result)
@@ -1173,6 +1192,7 @@ class ControlPlaneClient:
       labels: Optional[Dict[str, str]] = None,
       configs: Optional[Dict[str, Any]] = None,
       workload_targets: Optional[List[Dict[str, Any]]] = None,
+      auto_capture_settings: Mapping[str, Any] | None = None,
       update_mask: str = "*",
   ) -> Dict[str, Any]:
     """Attempt to update an existing ML run once."""
@@ -1183,7 +1203,7 @@ class ControlPlaneClient:
     ):
       payload = copy.deepcopy(self.last_updated_run)
     else:
-      payload = self.get_ml_run(name)
+      payload = copy.deepcopy(self.get_ml_run(name))
     need_update = force
 
     # When adopting a run pre-created by the GKE operator / XMON (created_by !=
@@ -1248,6 +1268,45 @@ class ControlPlaneClient:
       if configs_modified:
         payload["configs"] = existing_configs
         need_update = True
+
+    if auto_capture_settings is not None:
+      existing_auto_capture = payload.get("autoCaptureSettings")
+      if not isinstance(existing_auto_capture, dict):
+        existing_auto_capture = {}
+      had_existing_auto_capture = bool(existing_auto_capture)
+      if not auto_capture_settings:
+        if had_existing_auto_capture:
+          payload["autoCaptureSettings"] = {}
+          need_update = True
+      else:
+        auto_capture_modified = False
+        for raw_key, value in auto_capture_settings.items():
+          # pylint: disable=protected-access
+          key = mlrun_types._AUTO_CAPTURE_CAMEL_CASE_MAP.get(raw_key, raw_key)
+          # pylint: enable=protected-access
+          if value is None:
+            if key in existing_auto_capture:
+              del existing_auto_capture[key]
+              auto_capture_modified = True
+            continue
+          default_val = None
+          if had_existing_auto_capture:
+            default_val = _PROTO3_AUTO_CAPTURE_DEFAULTS.get(key)
+          existing_val = existing_auto_capture.get(key, default_val)
+          if existing_val != value:
+            auto_capture_modified = True
+          existing_auto_capture[key] = value
+        if auto_capture_modified:
+          payload["autoCaptureSettings"] = existing_auto_capture
+          need_update = True
+    elif "auto_capture_settings" in (
+        m.strip() for m in update_mask.split(",")
+    ):
+      if payload.get("autoCaptureSettings"):
+        del payload["autoCaptureSettings"]
+        need_update = True
+      else:
+        payload.pop("autoCaptureSettings", None)
 
     if workload_targets is not None:
       logger.info("check and update workload_targets: %s", workload_targets)

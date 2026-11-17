@@ -34,6 +34,7 @@
   - [Programmatic Profile Capture](#programmatic-profile-capture)
   - [Multi-host (process) profiling](#multi-host-process-profiling)
   - [Enable On-Demand Profile Capture](#enable-on-demand-profile-capture)
+  - [Configure Automatic Profile Capture (`AutoCaptureSettings`)](#configure-automatic-profile-capture-autocapturesettings)
   - [Viewing Logs, Metrics and Profiles](#viewing-logs-metrics-and-profiles)
   - [Package Workload with SDK with Dockerfile for GKE](#package-workload-with-sdk-with-dockerfile-for-gke)
   - [Deploy Workload with SDK integrated](#deploy-workload-with-sdk-integrated)
@@ -643,6 +644,12 @@ run = machinelearning_run(
 )
 ```
 
+`auto_capture_settings` Optional. An `mlrun_types.AutoCaptureSettings` instance
+(or dictionary) configuring automatic profile capture when performance
+degradation is detected. Cannot be enabled when `metric_only_run=True`. See
+[Configure Automatic Profile Capture (`AutoCaptureSettings`)](#configure-automatic-profile-capture-autocapturesettings)
+for details.
+
 ### Write configs using yaml or json
 
 For many workloads, there are too many configs to define directly in your
@@ -949,6 +956,40 @@ operator along with injection webhook into the GKE cluster (see prereq section).
 This will ensure that your machine learning run knows which GKE nodes it is
 running on and so on-demand capture drop down can auto populate these nodes
 automatically.
+
+### Configure Automatic Profile Capture (`AutoCaptureSettings`)
+
+You can configure automatic profile capture when creating or updating a machine
+learning run using `AutoCaptureSettings` (or a dictionary):
+
+```python
+from google_cloud_mldiagnostics import (
+    machinelearning_run,
+    mlrun_types,
+    update_auto_capture_settings,
+)
+
+run = machinelearning_run(
+    name="<run_name>",
+    gcs_path="gs://<bucket>",
+    on_demand_xprof=True,
+    auto_capture_settings=mlrun_types.AutoCaptureSettings(
+        enabled=True,
+        default_duration="10s",
+        capture_type=mlrun_types.CaptureType.SNAPSHOT_OVER_ON_DEMAND,
+        default_profiler_targets=["host-0"],
+        host_tracer_level=mlrun_types.HostTracerLevel.HOST_TRACER_LEVEL_INFO,
+        device_tracer_level=mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
+        python_tracer_level=mlrun_types.PythonTracerLevel.PYTHON_TRACER_LEVEL_DISABLED,
+        max_session_count_per_event=5,
+    ),
+)
+
+# Update automatic profile capture settings on the active run
+update_auto_capture_settings(
+    mlrun_types.AutoCaptureSettings(enabled=False)
+)
+```
 
 ### Viewing Logs, Metrics and Profiles
 

@@ -23,6 +23,13 @@ from . import custom_types
 
 
 machinelearning_run = api.machinelearning_run
+update_auto_capture_settings = api.update_auto_capture_settings
 metrics = api.metrics
 xprof = core.xprof.Xprof
 metric_types = custom_types.metric_types
+mlrun_types = custom_types.mlrun_types
+AutoCaptureSettings = custom_types.mlrun_types.AutoCaptureSettings
+CaptureType = custom_types.mlrun_types.CaptureType
+DeviceTracerLevel = custom_types.mlrun_types.DeviceTracerLevel
+HostTracerLevel = custom_types.mlrun_types.HostTracerLevel
+PythonTracerLevel = custom_types.mlrun_types.PythonTracerLevel
