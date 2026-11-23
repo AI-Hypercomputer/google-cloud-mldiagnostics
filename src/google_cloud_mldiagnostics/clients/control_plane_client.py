@@ -684,50 +684,124 @@ class ControlPlaneClient:
 
     return operation
 
+  @staticmethod
+  def build_target_session(
+      start_time: float,
+      end_time: Optional[float],
+      session_phase: str,
+  ) -> Dict[str, str]:
+    """Builds a single `targetSessions` map entry for a ProfilerSession.
+
+    Args:
+        start_time: Start time of the target capture (POSIX seconds).
+        end_time: End time of the target capture (POSIX seconds), or None if
+          still running.
+        session_phase: The phase of the target session (e.g. "ACTIVE",
+          "SUCCEEDED", "FAILED").
+
+    Returns:
+        A dict with RFC 3339 `startTime`/`endTime` and `sessionPhase`.
+    """
+    start_time_str = datetime.datetime.fromtimestamp(
+        start_time, datetime.timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if end_time is not None:
+      end_time_str = datetime.datetime.fromtimestamp(
+          end_time, datetime.timezone.utc
+      ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+      end_time_str = "0001-01-01T00:00:00Z"
+    return {
+        "startTime": start_time_str,
+        "sessionPhase": session_phase,
+        "endTime": end_time_str,
+    }
+
   def update_profiler_session(
       self,
       ml_run_id: str,
       profiler_session_id: str,
       gsc_file_path: str,
-      profiler_target: str,
-      start_time: float,
-      end_time: Optional[float],
-      session_phase: str,
+      profiler_target: Optional[str] = None,
+      start_time: Optional[float] = None,
+      end_time: Optional[float] = None,
+      session_phase: Optional[str] = None,
+      *,
+      target_sessions: Optional[Dict[str, Dict[str, str]]] = None,
+      kind: str = "KIND_PROGRAMMATIC",
   ) -> Dict[str, Any]:
-    """Update an existing ProfilerSession resource."""
+    """Update an existing ProfilerSession resource.
+
+    Reports the completion state of one or more profiler targets for an
+    existing session via `PATCH ...?update_mask=target_sessions`. The control
+    plane aggregates the target phases into the session state (and, on
+    SUCCEEDED, triggers proactive XProf cache generation), so this is the
+    single completion signal for programmatic and on-demand captures alike.
+
+    Either pass a single target (`profiler_target`, `start_time`, `end_time`,
+    `session_phase`) - the programmatic SDK path - or pass a prebuilt
+    multi-target `target_sessions` map (see `build_target_session`), which is
+    what the on-demand `collect_profile` command uses to report every captured
+    host in one call.
+
+    Args:
+        ml_run_id: The ID of the ML run.
+        profiler_session_id: The ID of the existing profiler session.
+        gsc_file_path: The GCS path for the profiler session data.
+        profiler_target: The profiler target resource name (single-target mode).
+        start_time: Start time of the capture (single-target mode).
+        end_time: End time of the capture, or None (single-target mode).
+        session_phase: The phase of the target session (single-target mode).
+        target_sessions: Map of profiler target name to target session dict
+          (multi-target mode). Mutually exclusive with `profiler_target`.
+        kind: The ProfilerSession kind to send in the body (e.g.
+          "KIND_PROGRAMMATIC", "KIND_ON_DEMAND"). The control plane ignores it
+          for partial updates but it keeps the request self-describing.
+
+    Returns:
+        The completed operation as a dictionary.
+
+    Raises:
+        ValueError: If neither or both of `profiler_target` and
+          `target_sessions` are provided.
+        requests.exceptions.HTTPError: If the request fails with a non-409
+          error.
+        RuntimeError: If the request keeps failing with 409 after retries.
+    """
+    if (profiler_target is None) == (target_sessions is None):
+      raise ValueError(
+          "Exactly one of profiler_target or target_sessions must be provided."
+      )
     parent = f"projects/{self.project_id}/locations/{self.location}/machineLearningRuns/{ml_run_id}"
     url = f"{self.base_url}/{parent}/profilerSessions/{profiler_session_id}"
 
-    if end_time is not None:
-      duration_sec = end_time - start_time
-      duration_str = f"{max(0.001, duration_sec):.3f}s"
-      end_time_str = datetime.datetime.fromtimestamp(
-          end_time, datetime.timezone.utc
-      ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if target_sessions is None:
+      if not profiler_target or start_time is None or session_phase is None:
+        raise ValueError(
+            "profiler_target, start_time and session_phase are required in"
+            " single-target mode."
+        )
+      target_sessions = {
+          profiler_target: self.build_target_session(
+              start_time, end_time, session_phase
+          )
+      }
+      if end_time is not None:
+        duration_str = f"{max(0.001, end_time - start_time):.3f}s"
+      else:
+        duration_str = "0.001s"
     else:
+      if not target_sessions:
+        raise ValueError("target_sessions must not be empty.")
       duration_str = "0.001s"
-      end_time_str = "0001-01-01T00:00:00Z"
-
-    start_time_str = datetime.datetime.fromtimestamp(
-        start_time, datetime.timezone.utc
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    target_session = {
-        "startTime": start_time_str,
-        "sessionPhase": session_phase,
-    }
-    if end_time_str:
-      target_session["endTime"] = end_time_str
 
     payload = {
-        "profilerTargets": [profiler_target],
-        "targetSessions": {
-            profiler_target: target_session,
-        },
+        "profilerTargets": list(target_sessions.keys()),
+        "targetSessions": target_sessions,
         "storageFolderUri": gsc_file_path,
         "dashboardUri": "",
         "duration": duration_str,
-        "kind": "KIND_PROGRAMMATIC",
+        "kind": kind,
         "hostTracerLevel": "HOST_TRACER_LEVEL_INFO",
         "deviceTracerLevel": "DEVICE_TRACER_LEVEL_ENABLED",
         "pythonTracerLevel": "PYTHON_TRACER_LEVEL_DISABLED",
@@ -783,6 +857,41 @@ class ControlPlaneClient:
         f" %s reached",
         _MAX_RETRIES,
     )
+
+  def get_profiler_session(
+      self, ml_run_id: str, profiler_session_id: str
+  ) -> Dict[str, Any]:
+    """Gets an existing ProfilerSession resource.
+
+    Args:
+        ml_run_id: The ID of the ML run that owns the session.
+        profiler_session_id: The ID of the profiler session.
+
+    Returns:
+        The ProfilerSession resource as a dictionary.
+
+    Raises:
+        requests.exceptions.HTTPError: If the request fails (e.g. 404 when the
+          session does not exist).
+    """
+    url = f"{self.ml_runs_path}/{ml_run_id}/profilerSessions/{profiler_session_id}"
+    logger.debug("Get Profiler Session request: url=%s", url)
+    response = requests.get(url, headers=self._get_headers())
+    try:
+      response.raise_for_status()
+    except requests.exceptions.HTTPError:
+      logger.error(
+          "Get Profiler Session request failed: status_code=%s, content=%s",
+          response.status_code,
+          response.text,
+      )
+      raise
+    json_response = response.json()
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(
+          "Get Profiler Session response: %s", pprint.pformat(json_response)
+      )
+    return json_response
 
   def get_ml_run(self, name: str) -> Dict[str, Any]:
     """Get an existing ML run using the Google Cloud API.

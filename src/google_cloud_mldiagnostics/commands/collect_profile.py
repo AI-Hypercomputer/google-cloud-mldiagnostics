@@ -24,9 +24,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import functools
-from typing import List
+import time
+from typing import Dict, List
 import urllib.parse
 
+from google_cloud_mldiagnostics.clients import control_plane_client
+from google_cloud_mldiagnostics.utils import gcp
 import requests
 
 
@@ -36,9 +39,19 @@ of interest. You can do this via `jax.profiler.start_server(<port>)`. Once the
 program is running and the profiler server has started, you can run
 `collect_profile` to trace the execution for a provided duration. The trace 
 file will be dumped into a directory (determined by `--log_dir`).
+
+When `--session_name` is set and `--log_dir` is a GCS path (which is how the
+GKE connection operator invokes this command for on-demand captures), the
+outcome of the capture is reported back to the Hypercompute Cluster control
+plane via UpdateProfilerSession so that the session transitions to
+SUCCEEDED/FAILED without waiting for a bucket scan (and, on success, XProf
+proactive cache generation is triggered). Reporting is best-effort and never
+changes the exit status of the capture itself.
 """
 
 DEFAULT_NUM_TRACING_ATTEMPTS = 3
+_GCS_PREFIX = "gs://"
+_ON_DEMAND_KIND = "KIND_ON_DEMAND"
 parser = argparse.ArgumentParser(description=_DESCRIPTION)
 parser.add_argument(
     "--hosts",
@@ -65,8 +78,11 @@ parser.add_argument(
     "--session_name",
     default="",
     help=(
-        "Session name to use for xprof session timestamp for multi host"
-        " profiling. Not effect for now. Will be implemented later."
+        "Session name to use for the xprof session (sub-directory under"
+        " <log_dir>/plugins/profile/) for multi host profiling. For on-demand"
+        " captures this is the ProfilerSession ID; together with a GCS"
+        " --log_dir it enables reporting the capture outcome to the control"
+        " plane."
     ),
     type=str,
 )
@@ -186,7 +202,7 @@ def _validate_hostnames(
 
 def _collect_profile_http(
     host_str: str, port: int, duration_in_ms: int, log_dir: str
-):
+) -> bool:
   """Sends an HTTP profile collection request to the specified host.
 
   Args:
@@ -194,13 +210,16 @@ def _collect_profile_http(
     port: The port number of the profiler server on the host.
     duration_in_ms: The duration of the trace collection in milliseconds.
     log_dir: The directory where the profiling logs will be saved.
+
+  Returns:
+    True if the host accepted the profile collection request, False otherwise.
   """
   host = host_str.strip()
   if not host:
     print(
         "Skipping HTTP profile collection: host is null or empty.", flush=True
     )
-    return
+    return False
   try:
     url = urllib.parse.urljoin(f"http://{host}:{port}", "profiling")
     print(
@@ -221,12 +240,14 @@ def _collect_profile_http(
         f" {host}:{port}.",
         flush=True,
     )
+    return True
   except requests.exceptions.RequestException as http_e:
     print(
         f"HTTP fallback profile collection failed for {host}:{port}:"
         f" {http_e}.",
         flush=True,
     )
+    return False
 
 
 def _collect_profile_xprof(
@@ -307,7 +328,7 @@ def _collect_profile(
     python_tracer_level: int,
     override_hostnames: str,
     use_system_hostname: bool,
-):
+) -> Dict[str, bool]:
   """Collects a profile from the specified hosts and ports.
 
   Args:
@@ -324,10 +345,20 @@ def _collect_profile(
       filenames.
     use_system_hostname: If True, use the system hostname for trace filenames
       instead of the IP address.
+
+  Returns:
+    A mapping from each host in `hosts` (in order) to whether the capture
+    succeeded for that host. The xprof gRPC path is all-or-nothing; the HTTP
+    fallback reports per-host results.
+
+  Raises:
+    RuntimeError: If the xprof capture fails for a reason other than the
+      gRPC/HTTP mismatch handled by the HTTP fallback.
   """
   # This script will be used from GKE so we print to guarntee that output
   # will have this messages without additional configuration.
   print(f"Starting remote profile for {hosts} on {port}...")
+  host_list = hosts.split(",")
 
   try:
     _collect_profile_xprof(
@@ -343,6 +374,7 @@ def _collect_profile(
         use_system_hostname=use_system_hostname,
     )
     print(f"Dumped profiling information in: {log_dir}")
+    return {host: True for host in host_list}
   except RuntimeError as e:
     error_msg = str(e)
     # The actual unavailable details might be natively logged to stderr, but we
@@ -357,7 +389,6 @@ def _collect_profile(
           flush=True,
       )
 
-      host_list = hosts.split(",")
       with concurrent.futures.ThreadPoolExecutor(
           max_workers=min(len(host_list), 10)
       ) as executor:
@@ -368,9 +399,10 @@ def _collect_profile(
             duration_in_ms=duration_in_ms,
             log_dir=log_dir,
         )
-        list(executor.map(fallback_fn, host_list))
+        results = list(executor.map(fallback_fn, host_list))
 
       print(f"Dumped profiling information in: {log_dir}")
+      return dict(zip(host_list, results))
     else:
       raise
 
@@ -382,20 +414,208 @@ def _to_hosts_port(hosts: str, port: int):
   return ",".join(hosts_port)
 
 
+def _run_id_from_log_dir(log_dir: str) -> str:
+  """Returns the ML run ID encoded in an on-demand capture `--log_dir`.
+
+  The control plane triggers on-demand captures with
+  `--log_dir=<run gcs_path>/<run_id>`; the run ID is the last path segment.
+
+  Args:
+    log_dir: The `--log_dir` value.
+
+  Returns:
+    The run ID, or "" if `log_dir` is not a GCS path with at least one path
+    segment after the bucket.
+  """
+  if not log_dir.startswith(_GCS_PREFIX):
+    return ""
+  parts = [p for p in log_dir[len(_GCS_PREFIX) :].split("/") if p]
+  if len(parts) < 2:
+    return ""
+  return parts[-1]
+
+
+def _resolve_project_and_location() -> tuple[str, str]:
+  """Resolves the project and location of the ML run from GCE metadata.
+
+  This mirrors how the SDK picks defaults when the run is created
+  (`create_mlrun`), so a capture job running in the same project/region as the
+  workload resolves to the same resource parent. Dedicated method to allow
+  testing.
+
+  Returns:
+    A (project, location) tuple; either may be "" if metadata is unavailable.
+  """
+  return gcp.get_project_id() or "", gcp.get_instance_region() or ""
+
+
+def _build_control_plane_client(
+    project: str, location: str
+) -> control_plane_client.ControlPlaneClient:
+  """Creates the ControlPlaneClient used to report the capture outcome.
+
+  Dedicated method to allow testing.
+
+  Args:
+    project: Project ID or number of the ML run.
+    location: Location of the ML run.
+
+  Returns:
+    A configured ControlPlaneClient.
+  """
+  return control_plane_client.ControlPlaneClient(
+      project_id=project,
+      environment="prod",
+      location=location,
+  )
+
+
+def _report_profiler_session(
+    *,
+    hosts: str,
+    log_dir: str,
+    session_name: str,
+    start_time: float,
+    end_time: float,
+    host_results: Dict[str, bool],
+) -> bool:
+  """Reports the on-demand capture outcome to the control plane.
+
+  Resolves the ProfilerSession from the inputs the GKE connection operator
+  already passes (`--log_dir=<gcs_path>/<run_id>`, `--session_name=<session
+  id>`, project/location from GCE metadata), reads the session to obtain its
+  registered profiler targets (which are in the same order as `hosts`), and
+  issues a single UpdateProfilerSession (update_mask=target_sessions) carrying
+  one target session per host, mirroring what the programmatic SDK does on
+  `stop()`. The control plane aggregates the target phases into the
+  ProfilerSession state and, on SUCCEEDED, triggers XProf proactive cache
+  generation. This is best-effort: any failure is logged and swallowed so that
+  the capture exit status is never affected.
+
+  Args:
+    hosts: Comma separated hosts that were profiled.
+    log_dir: The base log directory passed to the profiler.
+    session_name: The xprof session name / ProfilerSession ID.
+    start_time: Capture start time (POSIX seconds).
+    end_time: Capture end time (POSIX seconds).
+    host_results: Per-host capture outcome from `_collect_profile`.
+
+  Returns:
+    True if the report was accepted by the control plane, False otherwise.
+  """
+  run_id = _run_id_from_log_dir(log_dir)
+  if not run_id or not session_name:
+    print(
+        "Skipping profiler session report: --log_dir must be a GCS path"
+        " ending in the ML run ID and --session_name must be set.",
+        flush=True,
+    )
+    return False
+
+  try:
+    project, location = _resolve_project_and_location()
+    if not project or not location:
+      print(
+          "Skipping profiler session report: could not resolve project/location"
+          " from GCE metadata.",
+          flush=True,
+      )
+      return False
+
+    client = _build_control_plane_client(project, location)
+    session = client.get_profiler_session(run_id, session_name)
+    session_resource = session.get("name", f"{run_id}/{session_name}")
+
+    if session.get("kind") != _ON_DEMAND_KIND:
+      print(
+          f"Skipping profiler session report for {session_resource}: kind"
+          f" {session.get('kind')!r} is not {_ON_DEMAND_KIND}.",
+          flush=True,
+      )
+      return False
+
+    host_list = [h.strip() for h in hosts.split(",") if h.strip()]
+    target_list = list(session.get("profilerTargets") or [])
+    if not target_list or len(target_list) != len(host_list):
+      print(
+          f"Skipping profiler session report for {session_resource}: session"
+          f" has {len(target_list)} profiler targets for {len(host_list)}"
+          " hosts.",
+          flush=True,
+      )
+      return False
+
+    target_sessions = {}
+    for host, target in zip(host_list, target_list):
+      phase = "SUCCEEDED" if host_results.get(host, False) else "FAILED"
+      target_sessions[target] = (
+          control_plane_client.ControlPlaneClient.build_target_session(
+              start_time, end_time, phase
+          )
+      )
+    storage_folder_uri = (
+        f"{log_dir.rstrip('/')}/plugins/profile/{session_name}"
+    )
+
+    print(
+        f"Reporting profiler session {session_resource} target phases"
+        f" {dict((t, s['sessionPhase']) for t, s in target_sessions.items())}"
+        " to the control plane...",
+        flush=True,
+    )
+    client.update_profiler_session(
+        ml_run_id=run_id,
+        profiler_session_id=session_name,
+        gsc_file_path=storage_folder_uri,
+        target_sessions=target_sessions,
+        kind=_ON_DEMAND_KIND,
+    )
+    print(
+        f"Successfully reported profiler session {session_resource} to the"
+        " control plane.",
+        flush=True,
+    )
+    return True
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    # Reporting must never fail the capture; the control plane will still
+    # reconcile the session via the GCS bucket scan.
+    print(
+        f"Failed to report profiler session {session_name} of run {run_id} to"
+        f" the control plane (capture result is unaffected): {e}",
+        flush=True,
+    )
+    return False
+
+
 def main(args: List[str] | None):
   parsed_args = parser.parse_args(args)
-  _collect_profile(
-      hosts=parsed_args.hosts,
-      port=parsed_args.port,
-      duration_in_ms=parsed_args.duration_in_ms,
-      log_dir=parsed_args.log_dir,
-      session_name=parsed_args.session_name,
-      host_tracer_level=parsed_args.host_tracer_level,
-      device_tracer_level=parsed_args.device_tracer_level,
-      python_tracer_level=parsed_args.python_tracer_level,
-      override_hostnames=parsed_args.override_hostnames,
-      use_system_hostname=parsed_args.use_system_hostname,
-  )
+  start_time = time.time()
+  host_results: Dict[str, bool] = {}
+  try:
+    host_results = _collect_profile(
+        hosts=parsed_args.hosts,
+        port=parsed_args.port,
+        duration_in_ms=parsed_args.duration_in_ms,
+        log_dir=parsed_args.log_dir,
+        session_name=parsed_args.session_name,
+        host_tracer_level=parsed_args.host_tracer_level,
+        device_tracer_level=parsed_args.device_tracer_level,
+        python_tracer_level=parsed_args.python_tracer_level,
+        override_hostnames=parsed_args.override_hostnames,
+        use_system_hostname=parsed_args.use_system_hostname,
+    )
+  finally:
+    if parsed_args.session_name and parsed_args.log_dir.startswith(
+        _GCS_PREFIX
+    ):
+      _report_profiler_session(
+          hosts=parsed_args.hosts,
+          log_dir=parsed_args.log_dir,
+          session_name=parsed_args.session_name,
+          start_time=start_time,
+          end_time=time.time(),
+          host_results=host_results,
+      )
 
 
 if __name__ == "__main__":
