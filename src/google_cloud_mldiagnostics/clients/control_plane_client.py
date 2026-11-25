@@ -1010,9 +1010,7 @@ class ControlPlaneClient:
         )
         if self._has_matching_gke_target(resolved_run, hostname):
           return resolved_run
-        if resolved_run_id and not resolved_run.get("workloadDetails", {}).get(
-            "targets"
-        ):
+        if resolved_run_id:
           try:
             resolved_run = self.get_ml_run(resolved_run_id)
             if self._has_matching_gke_target(resolved_run, hostname):

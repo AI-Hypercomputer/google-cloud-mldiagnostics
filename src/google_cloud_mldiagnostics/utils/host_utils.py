@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _K8S_NAMESPACE_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 _USER_INJECTED_GKE_DETAILS_KEY = "_user_injected"
 _SLURM_TASK_BLOCK_RE = re.compile(r"^(\d+)(?:\(x(\d+)\))?$")
+_MATCHABLE_TARGET_STATES = frozenset({"", "RUNNING", "STATE_UNSPECIFIED"})
 
 
 def _parse_non_negative_env_int(env_var: str) -> int | None:
@@ -120,16 +121,40 @@ def _get_in_cluster_namespace() -> str:
 def find_profiler_target(
     workload_details: Mapping[str, Any] | None, hostname: str
 ) -> str | None:
-  """Finds the profiler target displayName matching `hostname`."""
+  """Finds the running profiler target displayName matching `hostname`.
+
+  Skips targets whose `state` is explicitly non-running (such as `FAILED` or
+  `SUCCEEDED` pods from earlier GKE Indexed JobSet attempts), while matching
+  targets whose `state` is `RUNNING`, `STATE_UNSPECIFIED`, or omitted/empty by
+  exact `hostname`, exact `displayName`, or a `"{hostname}-"` `displayName`
+  prefix.
+
+  Args:
+    workload_details: Workload metadata mapping containing `targets`, or None
+      when no workload metadata is available.
+    hostname: Hostname or pod name prefix to match.
+
+  Returns:
+    The matching running target's `displayName`, or None if `hostname` is
+    empty, `workload_details` has no matching running target, or the matched
+    target omits `displayName`.
+  """
   if not hostname:
     return None
+  display_prefix = f"{hostname}-"
   for target in (workload_details or {}).get("targets") or []:
-    # In GKE, hostname is the pod name (or pod name prefix on Indexed JobSet).
+    if (target.get("state") or "") not in _MATCHABLE_TARGET_STATES:
+      continue
+    # In GKE, target["hostname"] is the node name and target["displayName"] is
+    # the pod name (exact match or "{hostname}-{suffix}" on Indexed JobSets).
     # In Slurm / Other orchestrators, hostname is the instance name.
-    if target.get("hostname", "") == hostname or target.get(
-        "displayName", ""
-    ).startswith(hostname):
-      return target.get("displayName", None)
+    display_name = target.get("displayName") or ""
+    if (
+        target.get("hostname") == hostname
+        or display_name == hostname
+        or display_name.startswith(display_prefix)
+    ):
+      return target.get("displayName")
   return None
 
 
