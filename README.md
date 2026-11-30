@@ -126,12 +126,12 @@ For more on enabling Cluster Director API, see [Enabling an API in your Google C
 
 The Google Service Account used by your workload requires the following IAM roles assigned on the project:
 
-1. `roles/clusterdirector.editor`: For full access to create and manage MLRun resources and view the user interface.
+1. `roles/hypercomputecluster.editor`: For full access to create and manage MLRun resources and view the user interface.
 1. `roles/logging.logWriter`: To write logs and metrics to Google Cloud Logging.
 1. `roles/storage.objectUser`: To save profiles to the GCS bucket specified in `machinelearning_run`.
 1. `roles/storage.bucketViewer`: To view the GCS bucket metadata for uploading profiles.
 
-For read-only access (viewing UI only, not creating MLRuns), `roles/clusterdirector.viewer` is sufficient.
+For read-only access (viewing UI only, not creating MLRuns), `roles/hypercomputecluster.viewer` is sufficient.
 
 For workloads on Google Kubernetes Engine, use [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity) to associate a Kubernetes Service Account with a Google Service Account that has been granted the required roles.
 
