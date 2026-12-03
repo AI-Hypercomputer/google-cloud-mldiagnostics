@@ -550,10 +550,19 @@ except Exception as e:
 
 ```
 
-`name` Required. A unique identifier for this specific run. SDK will
-automatically add a timestamp at the end of the name for GKE to make each run
-unique every time it is run. For GCE, the user needs to ensure this name is
-unique every time they run.
+`name` Required. A human-readable display name for this run (shown as
+`display_name` in the UI). Across GKE, Slurm, and custom orchestrators (K8s,
+etc.), the SDK derives the underlying unique MLRun ID from workload metadata
+rather than from `name`.
+
+`run_workload_id` Required for multi-host or multi-process workloads using
+custom orchestrators (K8s, etc.); optional for single-process runs and not
+needed on GKE or Slurm. A shared workload identifier used to group all hosts
+and worker processes of a run under a single MLRun ID. Pass the same value to
+`run_workload_id` (or set the `RUN_WORKLOAD_ID` environment variable) across
+every host and process, and use a unique value for each new run. Without it,
+each host or worker process generates a different MLRun ID instead of reporting
+to a single run.
 
 `run_group` Optional. An identifier that can help group multiple runs that
 belong to the same experiment/ml objective. Example: all runs associated with a
@@ -1347,6 +1356,7 @@ def worker_main():
       on_demand_xprof=True,
       log_system_metrics=True,
       framework=Framework.PYTORCH,
+      run_workload_id="<workload_id>",  # Required for custom orchestrators
   )
 
   # 3. Programmatic profiling session
@@ -1362,6 +1372,10 @@ def worker_main():
 *   `device = torch.accelerator.current_accelerator()`: Automatically resolves the local TPU device assigned to the current process (e.g., `tpu:0`).
 *   `machinelearning_run`: **All worker ranks must call `machinelearning_run(...)`** (do not guard with `if dist.get_rank() == 0:`). While the SDK internally skips control-plane registration on non-zero ranks, non-master ranks must still initialize `GlobalRunManager` (otherwise `prof.start()` raises `ProfilingError: No active ML run found for profiling` and hangs rank 0 at `torch.distributed.barrier()`) and start their local loopback profiler servers (`127.0.0.1:(10000 + local_rank)`) when `on_demand_xprof=True`.
 *   `framework=Framework.PYTORCH`: Informs the SDK that the workload is running PyTorch, ensuring that process ranks and device topologies are discovered using PyTorch accelerator APIs.
+*   `run_workload_id`: Required for multi-host or multi-process workloads using
+    custom orchestrators (K8s, etc.); ignored on GKE and Slurm. Set to the same
+    value across every host and worker process of a run, using a fresh value
+    for each new run.
 *   `on_demand_xprof=True`: Starts the host-level `OnDemandXprofProxyServer` on port `9999` on the host master process. When an on-demand profile is triggered from the Cloud Console, the proxy multiplexes the request to internal loopback profilers (`127.0.0.1:(10000 + local_rank)`) across all local TPU ranks, writing distinct `<hostname>_<rank>.xplane.pb` traces to Cloud Storage without port or file collisions.
 *   `log_system_metrics=True`: Periodically logs TPU duty cycle, TensorCore utilization, and HBM memory usage to Cloud Logging.
 *   **Programmatic Profiling Synchronization**: When calling `prof.start()` / `prof.stop()` (or `with xprof():`), the SDK automatically executes `torch.distributed.barrier()` before starting and stopping trace collection. This collective barrier ensures all worker processes begin and end profiling at the exact same execution step, unifying multi-rank traces under a single cohesive session in XProf.
@@ -1388,7 +1402,6 @@ def main():
       raise RuntimeError("No TPU devices found on this node.")
 
     nnodes = int(os.getenv("NNODES", "1"))
-    node_rank = int(os.getenv("NODE_RANK", "0"))
     master_addr = os.getenv("MASTER_ADDR", "localhost")
     master_port = os.getenv("MASTER_PORT", "29500")
 
@@ -1399,7 +1412,6 @@ def main():
         run_id="<run_id>",
         rdzv_backend="c10d",
         rdzv_endpoint="localhost:0" if nnodes == 1 else f"{master_addr}:{master_port}",
-        rdzv_configs={"rank": node_rank} if nnodes > 1 else {},
         max_restarts=0,
     )
     launcher.elastic_launch(config, worker_main)()
@@ -1422,25 +1434,36 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl wget libc++-dev libc++abi-dev libunwind8 \
-    && rm -rf /var/lib/apt/lists/*
-
-ENV PYTHONUNBUFFERED="1" \
-    PYTHONDONTWRITEBYTECODE="1" \
-    ALLOW_MULTIPLE_LIBTPU_LOAD="true"
+ENV PYTHONUNBUFFERED="1"
 
 RUN pip install --no-cache-dir \
-    torch \
-    libtpu \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
     torch_tpu \
-    google_cloud_mldiagnostics \
+    google-cloud-mldiagnostics \
     xprof
 
 COPY train.py ./
 
+EXPOSE 9999
 ENTRYPOINT ["python3", "train.py"]
 ```
+
+> **Note:** You can also use the prebuilt TorchTPU public release image
+> (`us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:latest`)
+> as your base image and install only `google-cloud-mldiagnostics` and `xprof`:
+>
+> ```dockerfile
+> FROM us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:latest
+>
+> WORKDIR /app
+>
+> RUN pip install --no-cache-dir google-cloud-mldiagnostics xprof
+>
+> COPY train.py ./
+>
+> EXPOSE 9999
+> ENTRYPOINT ["python3", "train.py"]
+> ```
 
 ### 4. Deploy on GKE with JobSet
 
@@ -1462,7 +1485,7 @@ spec:
           containerPort: 9999
       env:
         - name: TORCH_TPU_TOPOLOGY
-          value: "2x2"
+          value: "2,2,1"
       resources:
         limits:
           google.com/tpu: 4
@@ -1470,14 +1493,27 @@ spec:
           google.com/tpu: 4
 ```
 
-*   `network.enableDNSHostnames: true`: Enables deterministic pod DNS hostnames, required for distributed worker discovery and multi-host communication.
-*   `containerPort: 9999`: Exposes the `OnDemandXprofProxyServer` port for on-demand profiling captures from the Cloud Console.
-*   `TORCH_TPU_TOPOLOGY`: Informs the PyTorch TPU runtime of the slice topology (e.g. `2x2`).
+*   `network.enableDNSHostnames: true`: Enables deterministic pod DNS hostnames
+    so `set_tpu_launch_env()` can derive multi-host worker addresses from
+    `TPU_WORKER_HOSTNAMES` (required for multi-host JobSets).
+*   `containerPort: 9999`: Declares the `OnDemandXprofProxyServer` port used
+    for on-demand profiling captures from the Cloud Console.
+*   `TORCH_TPU_TOPOLOGY`: Sets the slice topology using comma-separated
+    dimensions (e.g., `"2,2,1"` for a 4-chip `2x2` v5e/v6e slice, `"2,4,1"`
+    for a 2-host `2x4` slice, or 4 dimensions such as `"2,2,1,2"` on
+    dual-core chips like TPU v7x). Auto-detected by `set_tpu_launch_env()` on
+    single-host slices, but required on multi-host slices.
 *   `google.com/tpu: 4`: Allocates 4 TPU chips to the container.
 
 ### 5. Deploy on GCE (TPU VM)
 
-For standalone development directly on a single-host TPU VM:
+For standalone development directly on a GCE TPU VM:
+
+> **Note:** When running directly on a TPU VM without GKE or Slurm, set the
+> `run_workload_id` parameter of `machinelearning_run()`, or the
+> `RUN_WORKLOAD_ID` environment variable, to the same value on every host (and
+> use a fresh value for each run) so all ranks and hosts report under a single
+> MLRun.
 
 ```bash
 # 1. Provision TPU VM
@@ -1489,7 +1525,7 @@ gcloud compute tpus tpu-vm create my-tpu-vm \
 
 # 2. Install dependencies & copy script
 gcloud compute tpus tpu-vm ssh my-tpu-vm --zone=us-central1-a \
-    --command="pip install --no-cache-dir torch libtpu torch_tpu google_cloud_mldiagnostics xprof"
+    --command="pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch_tpu google-cloud-mldiagnostics xprof"
 gcloud compute tpus tpu-vm scp train.py my-tpu-vm:~/train.py --zone=us-central1-a
 
 # 3. Execute workload
