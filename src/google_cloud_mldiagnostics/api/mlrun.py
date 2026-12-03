@@ -156,7 +156,10 @@ def machinelearning_run(
         added as a suffix to this name and is used as the display name.
       run_group: The run set this run belongs to.
       configs: dict of configuration parameters.
-      gcs_path: GCS path for storing run artifacts.
+      gcs_path: GCS URI or local/NFS directory path for storing run artifacts
+        and XProf profiles. In self-hosted mode, falls back to the
+        ``DIAGON_PROFILES_DIR`` environment variable when ``gcs_path`` is None
+        or empty.
       base_url: Optional URL for the self-hosted Diagon Control Plane.
       cluster_id: Optional cluster identifier for self-hosted runs.
       project: The Google Cloud project ID.
@@ -331,7 +334,14 @@ def machinelearning_run(
           f"{namespace}/{workload_id}/{cluster_id}"
       )
 
-  gcs_path = normalize_gcs_path(gcs_path)
+  if self_contained and not (gcs_path or "").strip():
+    env_profiles_dir = normalize_gcs_path(
+        (os.environ.get("DIAGON_PROFILES_DIR") or "").strip()
+    )
+    if env_profiles_dir:
+      gcs_path = env_profiles_dir
+  else:
+    gcs_path = normalize_gcs_path(gcs_path)
 
   extra_kwargs: dict[str, Any] = {}
   if self_contained:
