@@ -684,6 +684,98 @@ class ControlPlaneClient:
 
     return operation
 
+  def start_continuous_profiling(
+      self,
+      ml_run_id: str,
+      sweep_id: str,
+      profiler_target: str,
+      start_time: float,
+      session_phase: str,
+      device_tracer_level: str,
+      xprof_server_port: int,
+      status: Optional[Mapping[str, Any]] = None,
+  ) -> Dict[str, Any]:
+    """Reports continuous profiling started on a target by the SDK.
+
+    Args:
+        ml_run_id: The ID of the ML run.
+        sweep_id: The continuous profiling sweep ID shared by all hosts.
+        profiler_target: The profiler target resource name.
+        start_time: Start time of the continuous profiling.
+        session_phase: The result of the local start ("SUCCEEDED", "FAILED").
+        device_tracer_level: The `DeviceTracerLevel` name of the profiling.
+        xprof_server_port: The port of the local profiler server.
+        status: An optional `google.rpc.Status` dict of the local start.
+
+    Returns:
+        The response JSON dictionary.
+
+    Raises:
+        requests.exceptions.RequestException: If the HTTP request fails.
+    """
+    parent = f"projects/{self.project_id}/locations/{self.location}/machineLearningRuns/{ml_run_id}"
+    url = f"{self.base_url}/{parent}:startContinuousProfiling"
+
+    target_session: Dict[str, Any] = dict(
+        self.build_target_session(start_time, None, session_phase)
+    )
+    if status is not None:
+      target_session["status"] = dict(status)
+
+    payload = {
+        "profilerTargets": [profiler_target],
+        "targetSessions": {
+            profiler_target: target_session,
+        },
+        "kind": "KIND_PROGRAMMATIC",
+        "sweepId": sweep_id,
+        "deviceTracerLevel": device_tracer_level,
+        "xprofServerPort": xprof_server_port,
+    }
+
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(
+          "Start Continuous Profiling request: url=%s, json=%s",
+          url,
+          pprint.pformat(payload),
+      )
+
+    with requests.post(
+        url,
+        headers=self._get_headers(),
+        json=payload,
+    ) as response:
+      try:
+        response.raise_for_status()
+      except requests.exceptions.HTTPError:
+        # HTTP 409 means the run is busy with another mutation; the caller
+        # retries it, so don't log it as an error.
+        log = logger.info if response.status_code == 409 else logger.exception
+        log(
+            "Start Continuous Profiling request failed: status_code=%s,"
+            " content=%s",
+            response.status_code,
+            response.text,
+        )
+        raise
+
+      json_response = response.json()
+
+    logger.debug(
+        "Start Continuous Profiling response: %s", pprint.pformat(json_response)
+    )
+
+    if not json_response.get("done"):
+      operation = self._wait_for_operation(json_response["name"])
+    else:
+      operation = json_response
+
+    if operation.get("error"):
+      raise requests.exceptions.HTTPError(
+          f"Operation {operation.get('name')!r} failed: {operation['error']!r}"
+      )
+    return operation
+
   @staticmethod
   def build_target_session(
       start_time: float,

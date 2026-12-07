@@ -16,10 +16,17 @@
 
 import abc
 import enum
+import functools
+import hashlib
 import logging
+import posixpath
+import re
 import threading
 import time
+import types
 import typing
+import urllib.parse
+import uuid
 
 from google_cloud_mldiagnostics.core import global_manager
 from google_cloud_mldiagnostics.custom_types import exceptions
@@ -28,6 +35,180 @@ from google_cloud_mldiagnostics.utils import host_utils
 
 
 logger = logging.getLogger(__name__)
+
+# ==============================================================================
+# Continuous Profiling on the Local Profiler Server
+# ==============================================================================
+
+# The SDK starts continuous profiling with the same `ProfileRequest` as the ML
+# Diagnostics agent, so the agent's later snapshot and stop calls keep working.
+# The `xprof.api.continuous_profiling_snapshot` Python API cannot be used: it
+# always sends an empty repository root, a timestamp session ID and the service
+# address as host name.
+_START_CP_METHOD = "/tensorflow.ProfilerService/StartContinuousProfiling"
+_START_CP_TIMEOUT_SEC = 10.0  # Same deadline as the agent.
+_STOP_CP_METHOD = "/tensorflow.ProfilerService/StopContinuousProfiling"
+# Same deadline as the agent; stopping drains the TPU trace buffers.
+_STOP_CP_TIMEOUT_SEC = 300.0
+_SWEEP_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_GRPC_CODE_UNKNOWN = 2
+_GRPC_CODE_UNIMPLEMENTED = 12
+
+_continuous_profiling_lock = threading.Lock()
+# Held while a start_continuous_profiling call starts and reports; concurrent calls are skipped.
+_start_continuous_profiling_lock = threading.Lock()
+# (run name, sweep ID) of continuous profiling this process started and hasn't stopped.
+_started_sweeps_lock = threading.Lock()
+_started_continuous_profiling_sweeps: set[tuple[str, str]] = set()
+_continuous_profiling_pb2: typing.Any = None
+
+
+class ContinuousProfilingError(exceptions.ProfilingError):
+  """Raised when the local profiler server fails to start continuous profiling.
+
+  Attributes:
+    code: The google.rpc.Code of the failure.
+    message: The error message.
+  """
+
+  def __init__(self, code: int, message: str):
+    super().__init__(f"code {code}: {message}")
+    self.code = code
+    self.message = message
+
+
+def _continuous_profiling_sweep_id(run_id: str, session_id: str | None) -> str:
+  """Returns `session_id`, or a UUID4 derived from the run ID (same on all hosts)."""
+  if session_id is not None:
+    return session_id
+  seed = f"google-cloud-mldiagnostics/continuous-profiling/{run_id}"
+  digest = hashlib.sha256(seed.encode("utf-8")).digest()
+  return str(uuid.UUID(bytes=digest[:16], version=4))
+
+
+def _continuous_profiling_repository_root(gcs_path: str, run_id: str) -> str:
+  """Returns the session GCS path the control plane uses for a run.
+
+  Mirrors `utils.BuildSessionGCSPath(gcsPath, runID, "/plugins/profile/")` in
+  the control plane (Go `path.Join` of the elements, as a `gs://` URI).
+
+  Args:
+    gcs_path: The GCS path of the ML run.
+    run_id: The ML run ID.
+  """
+  parsed = urllib.parse.urlsplit(gcs_path)
+  path = posixpath.normpath(f"/{parsed.path}/{run_id}/plugins/profile")
+  path = path.lstrip("/")
+  return f"gs://{parsed.netloc}/{path}" if parsed.netloc else f"gs://{path}"
+
+
+def _get_continuous_profiling_pb2() -> typing.Any:
+  """Returns `ProfileRequest` and `Empty` classes for continuous profiling.
+
+  Only the `ProfileRequest` fields the SDK sets are declared, with the names
+  and numbers of the TSL profiler protos; the host and Python tracer levels
+  are left at 0 (disabled).
+  """
+  # TODO: [INTERNAL] - Use xprof_proxy._get_profiler_service_pb2() once it
+  # declares these fields.
+  global _continuous_profiling_pb2
+  with _continuous_profiling_lock:
+    if _continuous_profiling_pb2 is not None:
+      return _continuous_profiling_pb2
+    # pylint: disable=g-import-not-at-top
+    from google.protobuf import descriptor_pb2
+    from google.protobuf import descriptor_pool
+    from google.protobuf import message_factory
+    # pylint: enable=g-import-not-at-top
+
+    field = getattr(descriptor_pb2, "FieldDescriptorProto")
+    file_proto = getattr(descriptor_pb2, "FileDescriptorProto")(
+        name="google_cloud_mldiagnostics/continuous_profiling.proto",
+        package="tensorflow",
+        syntax="proto3",
+    )
+    opts = file_proto.message_type.add(name="ProfileOptions")
+    for name, number, field_type in (
+        ("device_tracer_level", 3, field.TYPE_UINT32),
+        ("version", 5, field.TYPE_UINT32),
+        ("enable_hlo_proto", 7, field.TYPE_BOOL),
+        ("session_id", 14, field.TYPE_STRING),
+    ):
+      opts.field.add(name=name, number=number, type=field_type)
+    opts.field.add(
+        name="advanced_configuration",
+        number=12,
+        type=field.TYPE_MESSAGE,
+        label=field.LABEL_REPEATED,
+        type_name=".tensorflow.ProfileOptions.AdvancedConfigurationEntry",
+    )
+    opts.nested_type.add(name="AdvancedConfigValue").field.add(
+        name="bool_value", number=2, type=field.TYPE_BOOL
+    )
+    entry = opts.nested_type.add(name="AdvancedConfigurationEntry")
+    entry.options.map_entry = True
+    entry.field.add(name="key", number=1, type=field.TYPE_STRING)
+    entry.field.add(
+        name="value",
+        number=2,
+        type=field.TYPE_MESSAGE,
+        type_name=".tensorflow.ProfileOptions.AdvancedConfigValue",
+    )
+    request = file_proto.message_type.add(name="ProfileRequest")
+    request.field.add(
+        name="opts",
+        number=4,
+        type=field.TYPE_MESSAGE,
+        type_name=".tensorflow.ProfileOptions",
+    )
+    for name, number in (
+        ("repository_root", 5),
+        ("session_id", 6),
+        ("host_name", 7),
+    ):
+      request.field.add(name=name, number=number, type=field.TYPE_STRING)
+    # ContinuousProfilingResponse is empty.
+    file_proto.message_type.add(name="Empty")
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(file_proto)
+    _continuous_profiling_pb2 = types.SimpleNamespace(**{
+        name: message_factory.GetMessageClass(
+            pool.FindMessageTypeByName(f"tensorflow.{name}")
+        )
+        for name in ("ProfileRequest", "Empty")
+    })
+    return _continuous_profiling_pb2
+
+
+def _stop_local_continuous_profiling(
+    port: int, started_key: tuple[str, str] | None = None
+) -> None:
+  """Stops continuous profiling on the local profiler server at `port`.
+
+  Args:
+    port: The port of the local profiler server.
+    started_key: The (run name, sweep ID) recorded when the profiling started.
+  """
+  import grpc  # pylint: disable=g-import-not-at-top
+
+  pb2 = _get_continuous_profiling_pb2()
+  try:
+    with grpc.insecure_channel(f"localhost:{port}") as channel:
+      # StopContinuousProfilingRequest is empty, like `Empty`.
+      channel.unary_unary(
+          _STOP_CP_METHOD,
+          request_serializer=lambda message: message.SerializeToString(),
+          response_deserializer=pb2.Empty.FromString,
+      )(pb2.Empty(), timeout=_STOP_CP_TIMEOUT_SEC)
+    if started_key is not None:
+      with _started_sweeps_lock:
+        _started_continuous_profiling_sweeps.discard(started_key)
+    logger.info(
+        "continuous_profiling_status: stopped (the control plane did not"
+        " record it)"
+    )
+  except grpc.RpcError as e:
+    logger.error("Failed to stop local continuous profiling: %s", e)
 
 
 # ==============================================================================
@@ -43,6 +224,54 @@ class BaseProfilerEngine(abc.ABC):
   def start_trace(self, gcs_dir: str, session_id: str) -> typing.Any:
     """Starts programmatic trace profiling and returns profiler handle."""
     pass
+
+  def start_continuous_profiling(
+      self,
+      port: int,
+      session_id: str,
+      repository_root: str,
+      hostname: str,
+      device_tracer_level: int,
+  ) -> None:
+    """Starts continuous profiling on the local profiler server at `port`.
+
+    Sends the same request as the ML Diagnostics agent: host and Python tracing
+    disabled, TPU circular buffer tracing enabled.
+
+    Raises:
+      ContinuousProfilingError: If the profiler server fails the request.
+    """
+    import grpc  # pylint: disable=g-import-not-at-top
+
+    pb2 = _get_continuous_profiling_pb2()
+    request = pb2.ProfileRequest(
+        session_id=session_id,
+        host_name=hostname,
+        repository_root=repository_root,
+    )
+    request.opts.version = 1  # The server ignores options with version 0.
+    request.opts.session_id = session_id
+    request.opts.device_tracer_level = device_tracer_level
+    request.opts.enable_hlo_proto = True
+    request.opts.advanced_configuration[
+        "tpu_circular_buffer_tracing"
+    ].bool_value = True
+    try:
+      with grpc.insecure_channel(f"localhost:{port}") as channel:
+        channel.unary_unary(
+            _START_CP_METHOD,
+            request_serializer=lambda message: message.SerializeToString(),
+            response_deserializer=pb2.Empty.FromString,
+        )(request, timeout=_START_CP_TIMEOUT_SEC, wait_for_ready=True)
+    except grpc.RpcError as e:
+      code_fn = getattr(e, "code", None)
+      details_fn = getattr(e, "details", None)
+      code = code_fn() if callable(code_fn) else None
+      details = details_fn() if callable(details_fn) else None
+      raise ContinuousProfilingError(
+          code.value[0] if code is not None else _GRPC_CODE_UNKNOWN,
+          details or str(e),
+      ) from e
 
   @abc.abstractmethod
   def stop_trace(self, handle: typing.Any, gcs_dir: str = "") -> None:
@@ -206,6 +435,36 @@ class PyTorchProfilerEngine(BaseProfilerEngine):
     self._synchronize_distributed_barrier()
     prof.start()
     return prof
+
+  def start_continuous_profiling(
+      self,
+      port: int,
+      session_id: str,
+      repository_root: str,
+      hostname: str,
+      device_tracer_level: int,
+  ) -> None:
+    """See base class.
+
+    With several processes per host, `port` is served by the profiler proxy of
+    local rank 0, which forwards the request to every local rank.
+    """
+    try:
+      super().start_continuous_profiling(
+          port, session_id, repository_root, hostname, device_tracer_level
+      )
+    except ContinuousProfilingError as e:
+      if (
+          e.code == _GRPC_CODE_UNIMPLEMENTED
+          and host_utils.get_local_world_size(mlrun_types.Framework.PYTORCH) > 1
+      ):
+        raise ContinuousProfilingError(
+            e.code,
+            "The multi-process PyTorch TPU profiler proxy of this SDK version"
+            " does not support continuous profiling; upgrade"
+            f" google-cloud-mldiagnostics. ({e.message})",
+        ) from e
+      raise
 
   def stop_trace(self, handle: typing.Any, gcs_dir: str = "") -> None:
     if handle is not None:
@@ -590,6 +849,171 @@ class Xprof:
           create_new_session=True, context_msg="on_start"
       )
 
+  def start_continuous_profiling(
+      self,
+      port: int = 9999,
+      device_tracer_level: (
+          mlrun_types.DeviceTracerLevel | str
+      ) = mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
+      session_id: str | None = None,
+  ) -> None:
+    """Starts continuous profiling on this host and reports it.
+
+    Args:
+        port: The port of the on-demand profiler server.
+        device_tracer_level: The device tracer level, or its name.
+        session_id: The sweep ID shared by all hosts. If None, it is derived
+          from the ML run ID.
+    """
+    # pylint: disable-next=protected-access
+    level = mlrun_types._parse_enum_field(
+        device_tracer_level,
+        mlrun_types.DeviceTracerLevel,
+        "device_tracer_level",
+        "DEVICE_TRACER_LEVEL_",
+    )
+    if level is None:
+      raise exceptions.MLRunConfigurationError(
+          f"Invalid device_tracer_level {device_tracer_level!r}."
+      )
+    if session_id is not None and not _SWEEP_ID_PATTERN.fullmatch(session_id):
+      raise exceptions.MLRunConfigurationError(
+          f"Invalid session_id {session_id!r}."
+      )
+    self._ensure_initialized()
+    run = self._resolved_run
+    if self._engine is None or run is None:
+      raise exceptions.ProfilingError("Profiler is not properly initialized.")
+
+    if (
+        not self._should_profile()
+        or run.control_plane_url  # No self-hosted continuous profiling.
+        or not host_utils.is_local_master_process(run.framework)
+    ):
+      logger.info("continuous_profiling_status: skipped")
+      return
+
+    if not _start_continuous_profiling_lock.acquire(blocking=False):
+      logger.info(
+          "continuous_profiling_status: skipped (another start is in progress)"
+      )
+      return
+    try:
+      self._start_continuous_profiling_locked(
+          self._engine, port, level, session_id, run
+      )
+    finally:
+      _start_continuous_profiling_lock.release()
+
+  def _start_continuous_profiling_locked(
+      self,
+      engine: BaseProfilerEngine,
+      port: int,
+      level: mlrun_types.DeviceTracerLevel,
+      session_id: str | None,
+      run: mlrun_types.MLRun,
+  ) -> None:
+    """Starts and reports continuous profiling, holding the start lock."""
+    manager = global_manager.GlobalRunManager.get_instance()
+    if manager.is_continuous_profiling_report_pending():
+      logger.info(
+          "continuous_profiling_status: skipped (a previous start is still"
+          " being reported)"
+      )
+      return
+
+    # The sweep ID and repository root derive from the canonical run ID.
+    if not manager.is_run_synced():
+      logger.error(
+          "continuous_profiling_status: failed (the ML run is not synced with"
+          " the control plane yet; call start_continuous_profiling again"
+          " later)"
+      )
+      return
+
+    if not run.gcs_path:
+      logger.error(
+          "continuous_profiling_status: failed (the ML run has no GCS path)"
+      )
+      return
+
+    sweep_id = _continuous_profiling_sweep_id(run.name, session_id)
+    started_key = (run.name, sweep_id)
+    with _started_sweeps_lock:
+      already_started = started_key in _started_continuous_profiling_sweeps
+    if already_started:
+      logger.info(
+          "continuous_profiling_status: skipped (already started for %s)",
+          sweep_id,
+      )
+      return
+
+    start_time = time.time()
+    status = None
+    try:
+      engine.start_continuous_profiling(
+          port,
+          sweep_id,
+          _continuous_profiling_repository_root(run.gcs_path, run.name),
+          host_utils.get_hostname(),
+          0
+          if level == mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_DISABLED
+          else 1,
+      )
+      session_phase = "SUCCEEDED"
+      with _started_sweeps_lock:
+        _started_continuous_profiling_sweeps.add(started_key)
+      logger.info("continuous_profiling_status: started (%s)", sweep_id)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      logger.error("Error starting continuous profiling: %s", e)
+      session_phase = "FAILED"
+      status = (
+          {"code": e.code, "message": e.message}
+          if isinstance(e, ContinuousProfilingError)
+          else {"code": _GRPC_CODE_UNKNOWN, "message": str(e)}
+      )
+
+    self._report_continuous_profiling(
+        sweep_id, start_time, session_phase, level, port, status, started_key
+    )
+
+  def _report_continuous_profiling(
+      self,
+      sweep_id: str,
+      start_time: float,
+      session_phase: str,
+      level: mlrun_types.DeviceTracerLevel,
+      port: int,
+      status: dict[str, typing.Any] | None,
+      started_key: tuple[str, str],
+  ) -> None:
+    try:
+      logger.info(
+          "Reporting continuous profiling sweep %r to the control plane",
+          sweep_id,
+      )
+      global_manager.GlobalRunManager.get_instance().start_continuous_profiling(
+          sweep_id=sweep_id,
+          start_time=start_time,
+          session_phase=session_phase,
+          device_tracer_level=level.value,
+          xprof_server_port=port,
+          status=status,
+          stop_local=(
+              functools.partial(
+                  _stop_local_continuous_profiling, port, started_key
+              )
+              if session_phase == "SUCCEEDED"
+              else None
+          ),
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      logger.exception(
+          "Failed to report continuous profiling for %r state %r",
+          sweep_id,
+          session_phase,
+      )
+
   def stop(self):
     """Stops the profiler."""
     if self._profiling_state == ProfilingState.SKIPPED:
@@ -777,3 +1201,40 @@ def start_on_demand_xprof(port: int = 9999):
 def stop_on_demand_xprof():
   """Stops an xprofz to allow on-demand profiling."""
   _ondemand_xprof_manager.stop()
+
+
+def start_continuous_profiling(
+    port: int = 9999,
+    device_tracer_level: (
+        mlrun_types.DeviceTracerLevel | str
+    ) = mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
+    session_id: str | None = None,
+    process_index_list: list[int] | None = None,
+) -> None:
+  """Starts continuous profiling and reports it to Google Cloud ML Diagnostics.
+
+  Continuous profiling keeps recording device activity in a TPU circular
+  buffer, so that snapshots of the most recent activity can be taken from the
+  Cluster Director UI at any time. Call this on every host after
+  `machinelearning_run(..., on_demand_xprof=True)`, like `Xprof.start()`: the
+  local master process of each selected host starts continuous profiling on
+  the on-demand profiler server, and the result is reported to the control
+  plane, which groups all hosts into one sweep. If the control plane is busy or
+  not ready yet, the report is retried in the background. Host and
+  Python tracing are not available. There is no stop API; stop it from the
+  Cluster Director UI.
+
+  Args:
+    port: The port of the on-demand profiler server (9999 with
+      `on_demand_xprof=True`).
+    device_tracer_level: The device tracer level, or its name.
+    session_id: The sweep ID shared by all hosts: 1 to 128 characters from
+      `[A-Za-z0-9._-]`, starting with a letter or digit. If None, it is derived
+      from the ML run ID. A stopped sweep cannot be restarted with the same ID,
+      so pass a new session_id to start again after a stop.
+    process_index_list: The process indices of the hosts to profile, as for
+      `Xprof`; None profiles all hosts.
+  """
+  Xprof(process_index_list=process_index_list).start_continuous_profiling(
+      port=port, device_tracer_level=device_tracer_level, session_id=session_id
+  )

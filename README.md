@@ -966,6 +966,88 @@ This will ensure that your machine learning run knows which GKE nodes it is
 running on and so on-demand capture drop down can auto populate these nodes
 automatically.
 
+### Start Continuous Profiling
+
+Continuous profiling keeps recording device activity in a TPU circular buffer,
+so that you can capture a snapshot of the most recent activity at any time from
+the Cluster Director UI, for example right after a slowdown or a hang. You can
+start continuous profiling from the Cluster Director UI, or from your workload
+with `start_continuous_profiling()`:
+
+```python
+from google_cloud_mldiagnostics import machinelearning_run
+from google_cloud_mldiagnostics import mlrun_types
+from google_cloud_mldiagnostics import start_continuous_profiling
+
+machinelearning_run(
+    name="<run_name>",
+    gcs_path="gs://<bucket>",
+    ...
+    # Required: starts the profiler server that continuous profiling runs on.
+    on_demand_xprof=True,
+)
+
+# Call on every host, like Xprof().start(). The profiling is started locally
+# and reported to ML Diagnostics; if ML Diagnostics is busy, the report is
+# retried in the background.
+start_continuous_profiling()
+
+# Optional arguments:
+start_continuous_profiling(
+    # Port of the on-demand profiler server (9999 with on_demand_xprof=True).
+    port=9999,
+    device_tracer_level=mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
+    # ID of the continuous profiling sweep, shared by all hosts. Defaults to an
+    # ID derived from the machine learning run.
+    session_id="my-sweep-1",
+    # Profile only the hosts with these process indices (default: all hosts).
+    process_index_list=[0, 2],
+)
+```
+
+On each selected host, the SDK starts continuous profiling on the local
+profiler server, with the same settings ML Diagnostics uses when you start
+continuous profiling from the UI, and then reports it to ML Diagnostics, which
+groups the hosts into one continuous profiling sweep of the run. Snapshots are
+written to the GCS path of the run, and you can take snapshots and stop the
+sweep from the Profiles tab of the run. As with programmatic profile capture,
+the host name in the trace files is the local hostname.
+
+Prerequisites:
+
+*   The machine learning run is created with `on_demand_xprof=True` and a
+    `gcs_path`, and is not a `metric_only_run`.
+*   The ML Diagnostics agent is installed on the cluster, so that snapshot and
+    stop requests reach the hosts (on GKE, install the connection operator; see
+    [Configure GKE Cluster](#configure-gke-cluster)).
+*   A JAX or PyTorch TPU version whose profiler server supports continuous
+    profiling.
+
+Limitations:
+
+*   There is no SDK API to stop continuous profiling; stop it from the
+    Cluster Director UI.
+*   Host and Python tracing are not available for continuous profiling; only
+    `device_tracer_level` can be set.
+*   A sweep that was stopped cannot be started again with the same
+    `session_id`: pass a new `session_id` to start continuous profiling again
+    in the same run.
+*   If the local start fails (for example because the profiler server of the
+    host is already running continuous profiling), the host is reported as
+    failed.
+*   ML Diagnostics processes one report per run at a time, so hosts retry with
+    a random delay while it is busy; on large jobs, recording all hosts can take
+    a few minutes. If a host's report can't be recorded within 10 minutes, or
+    ML Diagnostics rejects it, the SDK stops the continuous profiling it started
+    on that host.
+*   Only the local master process (local rank 0) of each host starts and reports
+    continuous profiling, and `process_index_list` selects hosts by the process
+    index of that process.
+*   Multi-process PyTorch on TPU (several processes per host) requires an SDK
+    version whose profiler proxy supports continuous profiling.
+*   Continuous profiling is not available with a self-hosted control plane.
+*   Look for `continuous_profiling_status` in the logs.
+
 ### Configure Automatic Profile Capture (`AutoCaptureSettings`)
 
 You can configure automatic profile capture when creating or updating a machine
