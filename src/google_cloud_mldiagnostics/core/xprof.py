@@ -525,13 +525,14 @@ class PyTorchProfilerEngine(BaseProfilerEngine):
         )
       return
 
-    from google_cloud_mldiagnostics.core import xprof_proxy  # pylint: disable=g-import-not-at-top
+    from google_cloud_mldiagnostics.core.pytorch.xprof_proxy import proxy_server  # pylint: disable=g-import-not-at-top
+    from google_cloud_mldiagnostics.core.pytorch.xprof_proxy import rank_client  # pylint: disable=g-import-not-at-top
 
     # In multi-process mode (e.g. 4 processes per host on TPU v5e), each local rank
     # deterministically binds its underlying C++ profiler server to loopback port
     # (base_internal_port + local_rank).
     base_internal_port = port + 1
-    internal_port = xprof_proxy.get_internal_port(
+    internal_port = rank_client.get_internal_port(
         local_rank, base_port=base_internal_port
     )
     try:
@@ -553,14 +554,14 @@ class PyTorchProfilerEngine(BaseProfilerEngine):
 
     # Only the host-local master (LOCAL_RANK 0) hosts the gRPC proxy on the external port.
     if host_utils.is_local_master_process(mlrun_types.Framework.PYTORCH):
-      self._proxy_server = xprof_proxy.OnDemandXprofProxyServer(
+      self._proxy_server = proxy_server.OnDemandXprofProxyServer(
           port=port,
           local_world_size=local_world_size,
           base_internal_port=base_internal_port,
       )
       self._proxy_server.start()
       logger.info(
-          "Started PyTorch TPU on-demand profiler proxy on external port %d,"
+          "Started PyTorch TPU profiler proxy on external port %d,"
           " fanning out to %d local ranks.",
           port,
           local_world_size,
