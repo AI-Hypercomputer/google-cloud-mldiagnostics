@@ -37,6 +37,125 @@ google-cloud-mldiagnostics is [available in PyPI](https://pypi.org/project/googl
 
 ## Releases
 
+### v1.0.14
+
+#### Changes
+
+- **Programmatic Continuous Profiling (`start_continuous_profiling`)**:
+  - Added `start_continuous_profiling()` so workloads can start continuous
+    profiling directly from code, recording device activity in a TPU circular
+    buffer so snapshots of the most recent activity can be taken at any time
+    from the Cluster Director UI (for example, right after a slowdown or hang).
+  - Added continuous profiling support (`StartContinuousProfiling`,
+    `GetSnapshot`, and `StopContinuousProfiling`) to the multi-process PyTorch
+    on TPU profiler proxy across all local ranks, and fixed
+    `ProfileOptions.session_id` field mapping in the proxy.
+
+  **Example Usage:**
+
+  ```python
+  from google_cloud_mldiagnostics import machinelearning_run
+  from google_cloud_mldiagnostics import start_continuous_profiling
+
+  machinelearning_run(
+      name="<run_name>",
+      gcs_path="gs://<bucket>",
+      # Required: starts the profiler server that continuous profiling runs on.
+      on_demand_xprof=True,
+  )
+
+  # Call once on every host (like xprof().start()). Profiling starts locally and
+  # is reported to ML Diagnostics (retried in the background if busy).
+  start_continuous_profiling()
+  ```
+
+  To customize the sweep, pass optional arguments to
+  `start_continuous_profiling()` instead:
+
+  ```python
+  from google_cloud_mldiagnostics import mlrun_types
+  from google_cloud_mldiagnostics import start_continuous_profiling
+
+  start_continuous_profiling(
+      port=9999,
+      device_tracer_level=mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
+      session_id="my-sweep-1",
+      process_index_list=[0, 2],
+  )
+  ```
+
+  - `port` *(optional, default `9999`)*: Port of the on-demand profiler server
+    (`9999` when enabled via `on_demand_xprof=True`).
+  - `device_tracer_level` *(optional, default `DEVICE_TRACER_LEVEL_ENABLED`)*:
+    Device tracer level (`mlrun_types.DeviceTracerLevel` enum or string name).
+  - `session_id` *(optional)*: Sweep ID shared across all hosts (1–128
+    characters from `[A-Za-z0-9._-]`, starting with a letter or digit). Defaults
+    to an ID derived from the machine learning run.
+  - `process_index_list` *(optional)*: List of process indices for hosts to
+    profile. Defaults to all hosts.
+
+  On each selected host, the SDK starts continuous profiling on the local
+  profiler server (with the same settings used when starting from the UI) and
+  reports it to ML Diagnostics, which groups hosts into a single continuous
+  profiling sweep of the run. Snapshots are written to the run's `gcs_path`, and
+  you can take snapshots or stop the sweep from the **Profiles** tab of the run.
+  As with programmatic profile capture, the host name in trace files is the
+  local hostname.
+
+  **Prerequisites:**
+
+  - The machine learning run is created with `on_demand_xprof=True` and a
+    `gcs_path`, and is not a `metric_only_run`.
+  - The ML Diagnostics agent is installed on the cluster so snapshot and stop
+    requests reach the hosts (on GKE, install the connection operator; see
+    [Configure GKE Cluster](https://pypi.org/project/google-cloud-mldiagnostics/#user-content-configure-gke-cluster)).
+  - A JAX or PyTorch TPU version whose profiler server supports continuous
+    profiling (`jax>=0.10.2` and `libtpu>=0.0.43`).
+
+  **Limitations:**
+
+  - There is no SDK API to stop continuous profiling; stop it from the Cluster
+    Director UI.
+  - Host and Python tracing are not available for continuous profiling; only
+    `device_tracer_level` can be set.
+  - A sweep that was stopped cannot be started again with the same `session_id`;
+    pass a new `session_id` to start continuous profiling again in the same run.
+  - If the local start fails (for example, because the host's profiler server is
+    already running continuous profiling), the host is reported as failed.
+  - ML Diagnostics processes one report per run at a time, so hosts retry with a
+    random delay while it is busy; on large jobs, recording all hosts can take a
+    few minutes. If a host's report cannot be recorded within 10 minutes or is
+    rejected, the SDK stops the continuous profiling it started on that host.
+  - Only the local primary process (local rank 0) of each host starts and
+    reports continuous profiling, and `process_index_list` selects hosts by the
+    process index of that process.
+  - Multi-process PyTorch on TPU (several processes per host) requires SDK
+    `v1.0.14+` (whose profiler proxy supports continuous profiling).
+  - Continuous profiling is not available with a self-hosted control plane.
+  - Look for `continuous_profiling_status` in the logs for status and
+    diagnostics.
+
+- **Automatic Profile Capture Configuration (`AutoCaptureSettings`)**:
+  - Added support for configuring automatic profile capture via the
+    `auto_capture_settings` parameter in `machinelearning_run()` and updating
+    settings on an active run via `update_auto_capture_settings()`.
+  - Added `AutoCaptureSettings`, `CaptureType`, `HostTracerLevel`,
+    `DeviceTracerLevel`, and `PythonTracerLevel` types to `mlrun_types` (also
+    exported at package top level). See
+    [Configure Automatic Profile Capture (`AutoCaptureSettings`)](https://pypi.org/project/google-cloud-mldiagnostics/#user-content-configure-automatic-profile-capture-autocapturesettings)
+    for details.
+
+- **Self-Hosted Workload Lifecycle & Profiling**:
+  - **Long-Lived Controllers (`Deployment`)**: In self-contained mode, final run
+    completion and failure states for `Deployment` workloads are now owned by
+    the cluster agent rather than Python process exit, preventing individual
+    process exits from closing long-lived serving runs.
+  - **`DIAGON_PROFILES_DIR` Fallback**: In self-hosted mode,
+    `machinelearning_run()` now falls back to the `DIAGON_PROFILES_DIR`
+    environment variable when `gcs_path` is omitted, enabling programmatic XProf
+    profiling to shared POSIX directories (ignored on managed Google Cloud
+    runs).
+
 ### v1.0.13
 
 #### Changes

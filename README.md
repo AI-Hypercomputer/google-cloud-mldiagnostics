@@ -34,6 +34,7 @@
   - [Programmatic Profile Capture](#programmatic-profile-capture)
   - [Multi-host (process) profiling](#multi-host-process-profiling)
   - [Enable On-Demand Profile Capture](#enable-on-demand-profile-capture)
+  - [Start Continuous Profiling](#start-continuous-profiling)
   - [Configure Automatic Profile Capture (`AutoCaptureSettings`)](#configure-automatic-profile-capture-autocapturesettings)
   - [Viewing Logs, Metrics and Profiles](#viewing-logs-metrics-and-profiles)
   - [Package Workload with SDK with Dockerfile for GKE](#package-workload-with-sdk-with-dockerfile-for-gke)
@@ -968,85 +969,56 @@ automatically.
 
 ### Start Continuous Profiling
 
-Continuous profiling keeps recording device activity in a TPU circular buffer,
-so that you can capture a snapshot of the most recent activity at any time from
-the Cluster Director UI, for example right after a slowdown or a hang. You can
-start continuous profiling from the Cluster Director UI, or from your workload
-with `start_continuous_profiling()`:
+Continuous profiling continuously records device activity in a TPU circular
+buffer so we can capture a snapshot of recent activity at any time from the
+Cluster Director UI (for example, right after a slowdown or hang). We can start
+continuous profiling from the Cluster Director UI or programmatically from the
+workload with `start_continuous_profiling()`:
 
 ```python
 from google_cloud_mldiagnostics import machinelearning_run
-from google_cloud_mldiagnostics import mlrun_types
 from google_cloud_mldiagnostics import start_continuous_profiling
 
 machinelearning_run(
     name="<run_name>",
     gcs_path="gs://<bucket>",
-    ...
     # Required: starts the profiler server that continuous profiling runs on.
     on_demand_xprof=True,
 )
 
-# Call on every host, like Xprof().start(). The profiling is started locally
-# and reported to ML Diagnostics; if ML Diagnostics is busy, the report is
-# retried in the background.
+# Call once on every host (like xprof().start()).
 start_continuous_profiling()
+```
 
-# Optional arguments:
+To customize the sweep, pass optional arguments to
+`start_continuous_profiling()` instead:
+
+```python
+from google_cloud_mldiagnostics import mlrun_types
+from google_cloud_mldiagnostics import start_continuous_profiling
+
 start_continuous_profiling(
-    # Port of the on-demand profiler server (9999 with on_demand_xprof=True).
     port=9999,
     device_tracer_level=mlrun_types.DeviceTracerLevel.DEVICE_TRACER_LEVEL_ENABLED,
-    # ID of the continuous profiling sweep, shared by all hosts. Defaults to an
-    # ID derived from the machine learning run.
     session_id="my-sweep-1",
-    # Profile only the hosts with these process indices (default: all hosts).
     process_index_list=[0, 2],
 )
 ```
 
-On each selected host, the SDK starts continuous profiling on the local
-profiler server, with the same settings ML Diagnostics uses when you start
-continuous profiling from the UI, and then reports it to ML Diagnostics, which
-groups the hosts into one continuous profiling sweep of the run. Snapshots are
-written to the GCS path of the run, and you can take snapshots and stop the
-sweep from the Profiles tab of the run. As with programmatic profile capture,
-the host name in the trace files is the local hostname.
+*   `port` *(optional, default `9999`)*: Port of the on-demand profiler server
+    (`9999` when enabled via `on_demand_xprof=True`).
+*   `device_tracer_level` *(optional, default `DEVICE_TRACER_LEVEL_ENABLED`)*:
+    Device tracer level (`mlrun_types.DeviceTracerLevel` enum or string name).
+*   `session_id` *(optional)*: Sweep ID shared across all hosts (1–128
+    characters from `[A-Za-z0-9._-]`, starting with a letter or digit). Defaults
+    to an ID derived from the machine learning run.
+*   `process_index_list` *(optional)*: List of process indices for hosts to
+    profile. Defaults to all hosts.
 
-Prerequisites:
-
-*   The machine learning run is created with `on_demand_xprof=True` and a
-    `gcs_path`, and is not a `metric_only_run`.
-*   The ML Diagnostics agent is installed on the cluster, so that snapshot and
-    stop requests reach the hosts (on GKE, install the connection operator; see
-    [Configure GKE Cluster](#configure-gke-cluster)).
-*   A JAX or PyTorch TPU version whose profiler server supports continuous
-    profiling.
-
-Limitations:
-
-*   There is no SDK API to stop continuous profiling; stop it from the
-    Cluster Director UI.
-*   Host and Python tracing are not available for continuous profiling; only
-    `device_tracer_level` can be set.
-*   A sweep that was stopped cannot be started again with the same
-    `session_id`: pass a new `session_id` to start continuous profiling again
-    in the same run.
-*   If the local start fails (for example because the profiler server of the
-    host is already running continuous profiling), the host is reported as
-    failed.
-*   ML Diagnostics processes one report per run at a time, so hosts retry with
-    a random delay while it is busy; on large jobs, recording all hosts can take
-    a few minutes. If a host's report can't be recorded within 10 minutes, or
-    ML Diagnostics rejects it, the SDK stops the continuous profiling it started
-    on that host.
-*   Only the local master process (local rank 0) of each host starts and reports
-    continuous profiling, and `process_index_list` selects hosts by the process
-    index of that process.
-*   Multi-process PyTorch on TPU (several processes per host) requires an SDK
-    version whose profiler proxy supports continuous profiling.
-*   Continuous profiling is not available with a self-hosted control plane.
-*   Look for `continuous_profiling_status` in the logs.
+Requires `on_demand_xprof=True`, `gcs_path`, the ML Diagnostics cluster
+agent/connection operator, and `jax>=0.10.2` with `libtpu>=0.0.43`. See the
+[v1.0.14 Release Notes](https://github.com/AI-Hypercomputer/google-cloud-mldiagnostics/blob/main/docs/release_notes.md#v1014)
+for full prerequisites, behavior details, and limitations.
 
 ### Configure Automatic Profile Capture (`AutoCaptureSettings`)
 
