@@ -1014,9 +1014,24 @@ start_continuous_profiling(
     to an ID derived from the machine learning run.
 *   `process_index_list` *(optional)*: List of process indices for hosts to
     profile. Defaults to all hosts.
+    *   **JAX** (1 process per host): Pass host process indices
+        (`0, 1, 2, ...`, for example `[0, 2]` for hosts 0 and 2).
+    *   **Multi-process PyTorch on TPU** (1 process per chip): Only the local
+        primary process (`LOCAL_RANK == 0`) on each host starts and reports
+        continuous profiling, and `process_index_list` matches each process's
+        global `torch.distributed.get_rank()`. Pass each target host's local
+        primary global rank (`host_index * chips_per_host`), for example
+        `[0, 8]` for hosts 0 and 2 on 4-chip hosts (or `[0, 4]` for hosts 0 and
+        1). Non-local-primary ranks (such as `1`, `2`, or `3` on a 4-chip host)
+        are skipped.
 
 Requires `on_demand_xprof=True`, `gcs_path`, the ML Diagnostics cluster
-agent/connection operator, and `jax>=0.10.2` with `libtpu>=0.0.43`. See the
+agent/connection operator, and a TPU profiler server with continuous profiling
+support (`jax>=0.10.2` with `libtpu>=0.0.43`, or multi-process PyTorch on TPU
+with SDK `v1.0.14+`). In multi-process PyTorch workloads, call `dist.barrier()`
+after `machinelearning_run(..., on_demand_xprof=True)` and before
+`start_continuous_profiling()` so all local worker profiler servers are ready
+before local rank 0 starts continuous profiling through the proxy. See the
 [v1.0.14 Release Notes](https://github.com/AI-Hypercomputer/google-cloud-mldiagnostics/blob/main/docs/release_notes.md#v1014)
 for full prerequisites, behavior details, and limitations.
 

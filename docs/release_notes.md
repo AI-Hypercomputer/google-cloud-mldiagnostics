@@ -92,7 +92,11 @@ google-cloud-mldiagnostics is [available in PyPI](https://pypi.org/project/googl
     characters from `[A-Za-z0-9._-]`, starting with a letter or digit). Defaults
     to an ID derived from the machine learning run.
   - `process_index_list` *(optional)*: List of process indices for hosts to
-    profile. Defaults to all hosts.
+    profile. Defaults to all hosts. For JAX (1 process per host), pass host
+    indices (`0, 1, 2, ...`). For multi-process PyTorch on TPU (1 process per
+    chip), pass each target host's local primary global rank
+    (`host_index * chips_per_host`, e.g., `[0, 8]` for hosts 0 and 2 on 4-chip
+    hosts); non-local-primary ranks are skipped.
 
   On each selected host, the SDK starts continuous profiling on the local
   profiler server (with the same settings used when starting from the UI) and
@@ -128,9 +132,13 @@ google-cloud-mldiagnostics is [available in PyPI](https://pypi.org/project/googl
     rejected, the SDK stops the continuous profiling it started on that host.
   - Only the local primary process (local rank 0) of each host starts and
     reports continuous profiling, and `process_index_list` selects hosts by the
-    process index of that process.
+    global process index (`torch.distributed.get_rank()` in PyTorch) of that
+    process (for example, `0, 4, 8, 12` on 4-chip PyTorch TPU hosts).
   - Multi-process PyTorch on TPU (several processes per host) requires SDK
-    `v1.0.14+` (whose profiler proxy supports continuous profiling).
+    `v1.0.14+` (whose profiler proxy supports continuous profiling). Call
+    `dist.barrier()` after `machinelearning_run(..., on_demand_xprof=True)` and
+    before `start_continuous_profiling()` so all local worker profiler servers
+    are ready before local rank 0 starts continuous profiling through the proxy.
   - Continuous profiling is not available with a self-hosted control plane.
   - Look for `continuous_profiling_status` in the logs for status and
     diagnostics.
